@@ -1,0 +1,67 @@
+---
+title: Architecture
+description: How kaptor's columnar databases, Bloom sieving, competitive mixture deconvolution, alignment-direct QC, and targeted locus assembly fit together.
+author: Tom Stanton
+icon: lucide/layers
+---
+
+# How kaptor Works Under the Hood
+
+kaptor models every stage of surface-locus typing as immutable [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) [NumPy](https://numpy.org/) containers built on [baclib](https://github.com/tomdstanton/baclib). Heavy sequence loops—decompression, [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving, minimizer extraction, seed coloring, read mapping, mixture deconvolution, variant calling, and [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph) compaction—run across CPU cores inside baclib's compiled [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) and [Rayon](https://github.com/rayon-rs/rayon) kernels.
+
+```mermaid
+flowchart LR
+    DB["~/.kaptor/databases.bacz\n(Databases, 1 Row Group / scheme)"]
+    IN["FASTQ / FASTA / GFA / .bacz / stdin\n(SE, PE, interleaved, --long)"]
+    S1["Stage 1: ReadIngestor + ReadScreener\n(Bloom sieve + uncapped Pseudoaligner)"]
+    H1["ScreenHits .bacz\n(candidates + sieved Reads)"]
+    S2["Stage 2: LocusTyper\n(ReadMapper + EM/VB + BIC + csq QC)"]
+    H2["LocusCalls .bacz\n(GeneCalls + recruited Reads)"]
+    S3["Stage 3: LocusAssembler\n(Short cDBG / Long HPC mDBG)"]
+    H3["LocusAssemblies .bacz\n(GFA graphs + SafeWalker walks)"]
+
+    DB --> S1
+    IN --> S1
+    S1 --> H1
+    DB --> S2
+    H1 --> S2
+    S2 --> H2
+    H2 --> S3
+    S3 --> H3
+```
+
+## Multi-Scheme Columnar Databases (`Databases` and `Loci`)
+
+Reference schemes are compiled from [Kaptive](https://github.com/klebgenomics/Kaptive) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) and [TOML](https://toml.io/) files by [`DatabaseCompiler`][kaptor.db.DatabaseCompiler] using baclib's Rust `GenBankReader`. Primary locus records are translated under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/) Table 11 (`GeneticCode.BACTERIAL`) and pre-indexed with canonical `NtHash2.DNA` minimizers into a ragged [`Loci`][kaptor.db.Loci] batch.
+
+[`Databases`][kaptor.db.Databases] packs one or more schemes into a keyed `RaggedBatch` indexed by scheme keyword (`KeyedBase`, `_key_field = "keywords"`). [`DatabaseManager`][kaptor.db.DatabaseManager] persists every installed scheme into a single [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) archive at `~/.kaptor/databases.bacz` using `BatchStore(..., row_group_size=1)`:
+
+- **Columnar metadata without unpacking sequences:** commands such as `kaptor db list` and `kaptor db info` read only metadata columns (`keywords`, `versions`, `taxa`, `lengths`) in $O(1)$ RAM.
+- **Namespace-safe joint indexing:** active loci across selected schemes are qualified internally as `<keyword>:<locus_id>` so colliding locus names across different taxa (`KL1` in multiple schemes) never collide during pseudoalignment, deconvolution, or assembly.
+- **Atomic store updates:** installs, updates, and removals rewrite through a temporary sibling file and commit with `os.replace`, leaving the archive consistent on failure.
+
+## Read Ingestion and Uncapped Screening (`ReadIngestor` and `ReadScreener`)
+
+[`ReadIngestor`][kaptor.pipeline.ReadIngestor] unifies single-end, dual-file paired (`R1 R2`), auto-detected interleaved [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), standalone or hybrid `--long` inputs, `.bacz` stage archives, and non-seekable `stdin` pipes:
+
+- **Adaptive Rust FASTQ sieving:** local FASTQ files under the direct-read size ceiling load through baclib's native C `libz`/BGZF/Zstd + Rayon `FastqReader.load()` path, while larger multi-gigabyte files and live `stdin` pipes stream in 64 MiB chunks so every chunk supplies thousands of reads to Rayon's parallel Bloom sieve.
+- **Length-aware Bloom gating and trimming:** a 64 KiB header peek checks whether an unpaired or `--long` FASTQ carries reads at least 1,000 bp long, selecting a higher Bloom hit threshold for long reads to suppress Poisson false positives across multi-kilobase reads while preserving high sensitivity on short reads. `ReadInfo.IS_LONG` is stamped automatically on long-read inputs, and `ReadTrimmer` runs strictly on short reads (`~reads.is_long_mask`).
+- **Uncapped equivalence-class screening:** [`ReadScreener`][kaptor.screen.ReadScreener] matches read minimizers against `Databases.colored_seeds` via `Pseudoaligner` with no secondary-hit cap, preventing conserved flanking genes (`galF`, `ugd`, `rmlABCD`) from starving higher-indexed loci. Exposure-normalized sparse deconvolution shortlists candidates using both rate and depth-invariant relative proportion thresholds, then prunes off-target long reads against candidate seeds via a parallel Rust `UInt64Index` while leaving Bloom-sieved short reads intact for downstream diverged-gene mapping and mate rescue.
+
+The resulting [`ScreenHits`][kaptor.screen.ScreenHits] batch embeds the compact sieved `Reads` in `_shared_fields`, letting `kaptor screen | kaptor type` pass one `.bacz` stream without re-reading raw FASTQ files.
+
+## Competitive Deconvolution and Alignment-Direct QC (`LocusTyper`)
+
+[`LocusTyper`][kaptor.typing.LocusTyper] builds a targeted `MapIndex` over only the shortlisted candidate loci and runs `ReadMapper` with `max_secondary` scaled to the candidate count so multi-mapping reads across homologous flanks are never truncated.
+
+- **Mixture deconvolution and mosaic pruning:** `ReadMappings.deconvolve` solves an exposure-normalized [expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or [variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) mixture model with block-local [Bayesian information criterion](https://en.wikipedia.org/wiki/Bayesian_information_criterion) backward pruning, eliminating chimeric mosaic ghosts while assigning fractional posterior weights to shared reads.
+- **Physical and coding integrity directly from alignments:** using posterior-weighted alignments, kaptor evaluates per-CDS `IntervalCoverages`, adjacent-gene `JunctionSupports` (tiling wide non-coding promoters such as `cpsACP` to `wzi` in 150 bp windows), interior soft-clip `Breakpoints` (excluding reference boundary overhangs), and continuous plus dominant-allele phased coding consequences (`Variants.csq` and `mutated_proteins` under bacterial Table 11, adapting `min_qual` automatically for dummy-quality SRA runs).
+- **Noise suppression and read recruitment:** 1–2 ORF mobile-element hitchhikers are rejected below the 25% partial completeness floor, incomplete intra-scheme allelic shadows sharing at least 60% amino-acid identity across every covered gene with a complete dominant call are pruned, and surviving calls recruit their posterior-supporting templates with intact mate pairs via `Reads.select_templates` into [`LocusCalls`][kaptor.typing.LocusCalls].
+
+## Targeted Locus Assembly (`LocusAssembler` and `LocusAssemblies`)
+
+[`LocusAssembler`][kaptor.assemble.LocusAssembler] operates per called locus on its recruited `Reads`, dispatching automatically from `ReadInfo.IS_LONG` or explicit `mode`:
+
+- **Short-read cDBG (`Assembler`):** builds a canonical base-space compacted de Bruijn graph with depth-adaptive solid $k$-mer floors, odd-$k$ clamping for short reads, dead-end tip clipping, and minor-depth 2-path bubble popping.
+- **Long-read mDBG (`SeederAssembler`):** builds a homopolymer-compressed seed-space de Bruijn graph over closed canonical DNA syncmers (`SyncmerSeeder`), projecting consensus run lengths back to base space with exact overlap [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)s, depth-adaptive tuple floors, tip clipping, and minor-depth bubble popping.
+- **Omnitig walks and graph export:** each locus graph is populated with `SafeWalker` omnitig paths (falling back to `NonBranchingWalker` on very large tangled graphs) and concatenated into a `KeyedBase`-indexed [`LocusAssemblies`][kaptor.assemble.LocusAssemblies] batch directly writable to `.bacz` or [GFA](https://gfa-spec.github.io/GFA-spec/) and spellable into linear contigs with optional `Polisher` polishing via `spelled_contigs()`.

@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use kaptor in your work, please cite it using the following metadata."
+title: "kaptor: Read-based surface-locus typing and mixture deconvolution."
+type: software
+authors:
+  - name: "Tom Stanton"
+    email: "tomdstanton@gmail.com"
+    orcid: "https://orcid.org/0000-0002-8898-4432"
+repository-code: "https://github.com/tomdstanton/kaptor"
+url: "https://tomdstanton.github.io/kaptor/"
+license: "GPL-3.0-only"

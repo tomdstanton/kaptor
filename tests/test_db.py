@@ -1,0 +1,162 @@
+"""Tests for `Loci`, `Databases`, `DatabaseCompiler`, and single-archive `DatabaseManager`."""
+
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from baclib.client.base import Client
+
+from kaptor.db import DatabaseCompiler, DatabaseError, DatabaseManager, Databases, StaleDatabaseError
+from tests.conftest import format_gbk_record, write_gbk_toml
+
+
+class _MockClient(Client):
+    """Offline mock replacing `baclib.client.base.Client` for `DatabaseManager` remote flows."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__("https://mock.local")
+        self._files = files
+
+    def get_bytes(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> bytes:
+        del allow_404, kwargs
+        key = endpoint.decode("utf-8") if isinstance(endpoint, bytes) else endpoint
+        if key not in self._files:
+            raise KeyError(key)
+        return self._files[key]
+
+    def map_concurrent[T, R](self, fn: Callable[[T], Any], items: Iterable[T]) -> list[R]:
+        return [fn(x) for x in items]
+
+
+def test_database_compiler_skips_extra_and_formats_unknown(sim_panel: dict[str, Any]) -> None:
+    """Verify `DatabaseCompiler` skips `Extra genes:`, translates CDSs, and fills `unknown (<locus>)`."""
+    ak = DatabaseCompiler.from_genbank(sim_panel["paths"]["sim_a_k"])
+    assert len(ak) == 1
+    assert bytes(ak[0].keyword) == b"sim_a_k"
+    assert int(ak[0].taxon) == 1001
+    assert len(ak[0].loci) == 3
+    assert ak[0].loci.seqs.ids.tolist() == [b"KL1", b"KL2", b"KL_1_2"]
+    assert ak[0].loci.serotypes.tolist() == [b"K1", b"K2", b"unknown (KL_1_2)"]
+    assert ak[0].loci[0].gene_clusters.tolist() == [b"galF", b"wzy", b"wzx", b"ugd"]
+    assert len(ak[0].loci[0].translations) == 4
+    assert ak[0].loci.seeds.total_elements > 0
+
+    ann = ak[0].loci.to_annotated_seqs()
+    assert len(ann) == 3 and len(ann.features) == 12
+
+
+def test_database_compiler_validation_errors(tmp_path: Path) -> None:
+    """Reject missing companion `.toml` or malformed metadata."""
+    lonely_gbk = tmp_path / "lonely.gbk"
+    lonely_gbk.write_text("", encoding="utf-8")
+    with pytest.raises(DatabaseError, match="Missing companion TOML"):
+        DatabaseCompiler.from_genbank(lonely_gbk)
+
+    bad_toml = tmp_path / "lonely.toml"
+    bad_toml.write_text('keyword = "only_one"\n', encoding="utf-8")
+    with pytest.raises(DatabaseError, match="missing required field"):
+        DatabaseCompiler.from_genbank(lonely_gbk, bad_toml)
+
+
+def test_databases_keyed_indexing_and_disambiguation(sim_panel: dict[str, Any]) -> None:
+    """Verify `KeyedBase`, `select`, colliding `KL1` qualification, `BloomFilter`, and `ColoredSeeds`."""
+    dbs: Databases = sim_panel["dbs"]
+    assert len(dbs) == 3
+    assert dbs.keywords.tolist() == [b"sim_a_k", b"sim_a_o", b"sim_b_k"]
+
+    sub = dbs.select(["sim_a_k", "sim_b_k"])
+    assert sub.keywords.tolist() == [b"sim_a_k", b"sim_b_k"]
+    assert len(sub.active_loci) == 5
+    qnames = sub.qualified_locus_names.tolist()
+    assert b"sim_a_k:KL1" in qnames and b"sim_b_k:KL1" in qnames
+
+    bf = sub.bloom_filter()
+    assert bf is sub.bloom_filter()
+    assert sub.colored_seeds.num_colors == 5
+    assert sub.expected_genes_per_locus().tolist() == [4, 4, 4, 4, 4]
+    assert np.all(sub.expected_bp_per_locus() > 2000)
+
+
+def test_single_archive_store_lifecycle_and_status_table(sim_panel: dict[str, Any], tmp_path: Path) -> None:
+    """Exercise single `databases.bacz` add_specs, unified status_table, selective load, upsert, remove, and reset."""
+    store = tmp_path / "databases.bacz"
+    paths = sim_panel["paths"]
+
+    added = DatabaseManager.add_specs([paths["sim_a_k"], paths["sim_a_o"]], store_path=store)
+    assert len(added) == 2 and store.is_file()
+    assert DatabaseManager.installed(store_path=store) == ["sim_a_k", "sim_a_o"]
+
+    status_all = DatabaseManager.status_table(store_path=store)
+    installed_only = DatabaseManager.status_table(store_path=store, installed_only=True)
+    avail_only = DatabaseManager.status_table(store_path=store, available_only=True)
+    assert len(installed_only) == 2
+    assert len(avail_only) == len(DatabaseManager.KNOWN)
+    assert len(status_all) == len(installed_only) + len(avail_only)
+
+    only_o = DatabaseManager.load("sim_a_o", store_path=store)
+    assert only_o.keywords.tolist() == [b"sim_a_o"] and len(only_o.active_loci) == 2
+
+    v2_dir = tmp_path / "v2"
+    v2_dir.mkdir()
+    gbk_v2, _ = write_gbk_toml(
+        v2_dir,
+        "sim_a_o",
+        1001,
+        [
+            format_gbk_record(
+                "OL101",
+                sim_panel["seqs"]["sim_a_o:OL101"],
+                [(f"g{i}", 36 + i * 600, 636 + i * 600) for i in range(4)],
+                serotype="O1",
+            )
+        ],
+        version="2.0.0",
+        antigen="O",
+    )
+    DatabaseManager.add_specs([gbk_v2, paths["sim_b_k"]], store_path=store)
+    meta2 = {row["keyword"]: row for row in DatabaseManager.metadata_table(store_path=store)}
+    assert set(meta2.keys()) == {"sim_a_k", "sim_a_o", "sim_b_k"}
+    assert meta2["sim_a_o"]["version"] == "2.0.0"
+
+    assert len(DatabaseManager.resolve(None, store_path=store)) == 3
+    assert DatabaseManager.resolve(["sim_a_k", paths["sim_b_k"]], store_path=store).keywords.tolist() == [
+        b"sim_a_k",
+        b"sim_b_k",
+    ]
+
+    rem = DatabaseManager.remove("sim_b_k", store_path=store)
+    assert rem.keywords.tolist() == [b"sim_a_k", b"sim_a_o"]
+    DatabaseManager.remove(all_dbs=True, store_path=store)
+    assert not store.is_file()
+
+
+def test_remote_add_specs_and_version_aware_update(sim_panel: dict[str, Any], tmp_path: Path) -> None:
+    """Verify `DatabaseManager.add_specs` (`owner/repo/db@branch`) and `update` version checks."""
+    store = tmp_path / "remote.bacz"
+    gbk_path: Path = sim_panel["paths"]["sim_a_k"]
+    gbk_raw = gbk_path.read_bytes()
+    toml_v1 = gbk_path.with_suffix(".toml").read_bytes()
+    toml_v2 = toml_v1.replace(b'version = "1.0.0"', b'version = "1.1.0"')
+
+    base = "testorg/synthetic-db/main"
+    client_v1 = _MockClient({f"{base}/sim_a_k.gbk": gbk_raw, f"{base}/sim_a_k.toml": toml_v1})
+    added = DatabaseManager.add_specs("testorg/synthetic-db/sim_a_k@main", store_path=store, client=client_v1)
+    assert added.keywords.tolist() == [b"sim_a_k"]
+
+    skipped = DatabaseManager.update("sim_a_k", store_path=store, client=client_v1)
+    assert len(skipped) == 0
+
+    client_v2 = _MockClient({f"{base}/sim_a_k.gbk": gbk_raw, f"{base}/sim_a_k.toml": toml_v2})
+    updated = DatabaseManager.update("all", store_path=store, client=client_v2)
+    assert updated.versions.tolist() == [b"1.1.0"]
+
+
+def test_stale_schema_version_raises(sim_panel: dict[str, Any], tmp_path: Path) -> None:
+    """Loading a `.bacz` archive stamped with an outdated schema version raises `StaleDatabaseError`."""
+    store = tmp_path / "stale.bacz"
+    stale_dbs = sim_panel["dbs"].replace(schema_meta=np.array([999, 21, 11], dtype=np.int32))
+    DatabaseManager._save_store(stale_dbs, store_path=store)
+    with pytest.raises(StaleDatabaseError):
+        DatabaseManager.load(store_path=store)
