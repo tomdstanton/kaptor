@@ -19,6 +19,7 @@ flowchart LR
     H2["LocusCalls .bacz\n(GeneCalls + recruited Reads)"]
     S3["Stage 3: LocusAssembler\n(Short cDBG / Long HPC mDBG)"]
     H3["LocusAssemblies .bacz\n(GFA graphs + SafeWalker walks)"]
+    TSV["KaptorTsv / kaptor tsv\n(Rust columnar TSV / CSV)"]
 
     DB --> S1
     IN --> S1
@@ -28,6 +29,10 @@ flowchart LR
     S2 --> H2
     H2 --> S3
     S3 --> H3
+    H1 --> TSV
+    H2 --> TSV
+    H3 --> TSV
+    DB --> TSV
 ```
 
 ## Multi-Scheme Columnar Databases (`Databases` and `Loci`)
@@ -65,3 +70,13 @@ The resulting [`ScreenHits`][kaptor.screen.ScreenHits] batch embeds the compact 
 - **Short-read cDBG (`Assembler`):** builds a canonical base-space compacted de Bruijn graph with depth-adaptive solid $k$-mer floors, odd-$k$ clamping for short reads, dead-end tip clipping, and minor-depth 2-path bubble popping.
 - **Long-read mDBG (`SeederAssembler`):** builds a homopolymer-compressed seed-space de Bruijn graph over closed canonical DNA syncmers (`SyncmerSeeder`), projecting consensus run lengths back to base space with exact overlap [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)s, depth-adaptive tuple floors, tip clipping, and minor-depth bubble popping.
 - **Omnitig walks and graph export:** each locus graph is populated with `SafeWalker` omnitig paths (falling back to `NonBranchingWalker` on very large tangled graphs) and concatenated into a `KeyedBase`-indexed [`LocusAssemblies`][kaptor.assemble.LocusAssemblies] batch directly writable to `.bacz` or [GFA](https://gfa-spec.github.io/GFA-spec/) and spellable into linear contigs with optional `Polisher` polishing via `spelled_contigs()`.
+
+## Tabular Export (`KaptorTsv` and `TsvWriter` Subclasses)
+
+Every kaptor `.bacz` container has a matching `TsvWriter` subclass in [`kaptor.tsv`][kaptor.tsv] backed by baclib's Rayon-parallel Rust columnar formatter:
+
+- **[`LocusCallsTsvWriter`][kaptor.tsv.LocusCallsTsvWriter] (`calls`):** tidy 1-row-per-called-locus schema keyed on `(sample, db, locus)` with all bounded ratios (`scheme_proportion`, `sample_proportion`, `completeness`, `coverage`, `identity`) normalized to [0.0, 1.0], closed gene-state counts (`genes_found`, `genes_total`, `partial_genes`, `missing_genes`, `novel_genes`, `truncated_genes`), and pipe-joined `TypingProblem` `flags` (`NONE` when clean).
+- **[`ScreenHitsTsvWriter`][kaptor.tsv.ScreenHitsTsvWriter] (`hits`):** Stage-1 candidate-locus screening table keyed on `(sample, db, locus)`.
+- **[`LocusAssembliesTsvWriter`][kaptor.tsv.LocusAssembliesTsvWriter] (`loci`, `unitigs`, `links`):** multi-table assembly graph projections joined to calls via `(sample, db, locus)`.
+- **[`DatabasesTsvWriter`][kaptor.tsv.DatabasesTsvWriter] (`databases`, `loci`):** reference store metadata (keyed on `db` with [0.0, 1.0] `id_threshold`) and per-locus reference summary with SIMD-computed `gc`.
+- **[`KaptorTsv`][kaptor.tsv.KaptorTsv] (`kaptor tsv`):** auto-detects the `.bacz` batch type, validates homogeneity across multi-archive cohort inputs (`kaptor tsv runs/*.bacz -o cohort.tsv.zst`), streams Row Groups under a single header, and auto-switches to `,` for `.csv` outputs (or explicit `--sep`).

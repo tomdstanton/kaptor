@@ -11,6 +11,8 @@ Provides composable one-stream-in, one-stream-out `.bacz` pipeline subcommands r
   emitting `LocusCalls` `.bacz`.
 - [`Assemble`][kaptor.cli.Assemble] (`kaptor assemble`): Stage-3 targeted bidirected cDBG/mDBG
   assembly emitting `LocusAssemblies` `.bacz`.
+- [`Tsv`][kaptor.cli.Tsv] (`kaptor tsv`): export one or more `.bacz` archives to TSV/CSV or
+  `stdout`.
 - [`Info`][kaptor.cli.Info] (`kaptor info`): display package metadata and version details.
 """
 
@@ -37,6 +39,7 @@ from kaptor.assemble import LocusAssembler
 from kaptor.db import DatabaseManager, Databases
 from kaptor.pipeline import KaptorPipeline, ReadIngestor, StageEvent
 from kaptor.screen import ReadScreener
+from kaptor.tsv import KaptorTsv
 from kaptor.typing import LocusTyper
 
 
@@ -642,6 +645,91 @@ class Assemble(Command):
 
 
 @final
+class Tsv(Command):
+    r"""Export one or more kaptor `.bacz` archives to a TSV/CSV file or stdout (`-`)."""
+
+    name = "tsv"
+
+    def __call__(
+        self,
+        inputs: Annotated[
+            tuple[Path, ...] | list[Path],
+            Arg(
+                positional=True,
+                block_tty="stdin",
+                help="One or more `.bacz` archives (`calls`, `screen`, `assemblies`, `databases`), or `-` for stdin.",
+            ),
+        ] = (),
+        *,
+        output: Annotated[
+            Path,
+            Arg(
+                short="-o",
+                group="Outputs",
+                help="Output TSV/CSV path, or `-` for stdout (`.gz`/`.bz2`/`.xz`/`.zst`).",
+            ),
+        ] = Path("-"),
+        table: Annotated[
+            str | None,
+            Arg(
+                short="-t",
+                group="Table Selection",
+                help="Table view (`calls`, `hits`, `loci`, `unitigs`, `links`, `databases`).",
+            ),
+        ] = None,
+        columns: Annotated[
+            list[str] | None,
+            Arg(short="-c", group="Formatting", help="Subset or reorder columns (repeatable or comma-separated)."),
+        ] = None,
+        sep: Annotated[
+            str | None,
+            Arg(group="Formatting", help="Column delimiter (defaults to tab, or `,` for `.csv` outputs)."),
+        ] = None,
+        no_header: Annotated[bool, Arg(group="Formatting", help="Omit the header line.")] = False,
+        precision: Annotated[int, Arg(group="Formatting", help="Decimal places for float columns (0-15).")] = 6,
+        na: Annotated[str, Arg(group="Formatting", help="Placeholder for missing or NaN values.")] = "NA",
+    ) -> dict[str, Any]:
+        r"""Detect the `.bacz` batch type and stream rows across all inputs under one header."""
+        eff_inputs = _CliShared.resolve_inputs(self, inputs, None)
+        is_stdout = _CliShared.is_stdout(output)
+        is_verbose = self.cli is not None and self.cli.verbose and not is_stdout
+        if is_stdout:
+            return KaptorTsv.export(
+                eff_inputs,
+                "-",
+                table=table,
+                columns=columns,
+                header=not no_header,
+                sep=sep,
+                na_rep=na,
+                float_precision=precision,
+            )
+        with _CliShared.live_status(self.cli, "tsv · exporting...", is_verbose=is_verbose):
+            summary = KaptorTsv.export(
+                eff_inputs,
+                output,
+                table=table,
+                columns=columns,
+                header=not no_header,
+                sep=sep,
+                na_rep=na,
+                float_precision=precision,
+            )
+        _CliShared.emit_box(
+            self.cli,
+            "kaptor tsv",
+            [
+                f"Inputs  : {summary['n_inputs']:,} archive(s)",
+                f"Table   : {summary['batch_type']}.{summary['table']} ({len(summary['columns'])} cols)",
+                f"Output  : {summary['output']} ({summary['bytes_written']:,} B)",
+                f"Elapsed : {summary['elapsed_s']:.3f} s",
+            ],
+            enabled=is_verbose,
+        )
+        return summary
+
+
+@final
 class Info(Command):
     r"""Display kaptor package metadata and version information."""
 
@@ -663,7 +751,7 @@ class App:
     CLI: ClassVar[Cli] = Cli(
         prog="kaptor",
         description="API-first Python library and CLI tool for read-based surface-locus typing and mixture deconvolution.",
-        commands=[Db, Screen, Type, Assemble, Info],
+        commands=[Db, Screen, Type, Assemble, Tsv, Info],
         enable_agent_flags=True,
         examples=(
             "```bash\n"
@@ -674,17 +762,17 @@ class App:
             "  | tee screen.bacz \\\n"
             "  | kaptor type | tee calls.bacz \\\n"
             "  | kaptor assemble > assemblies.bacz\n\n"
-            "# Start directly at typing or assembly from raw reads (interleaved auto-detected)\n"
-            "kaptor type SRR6307304.fastq.gz -o calls.bacz --json\n"
-            "kaptor assemble calls.bacz -o assemblies.bacz\n"
+            "# Export one or more .bacz archives directly to tidy TSV or CSV\n"
+            "kaptor type SRR6307304.fastq.gz | kaptor tsv > calls.tsv\n"
+            "kaptor tsv runs/*.bacz -o cohort.tsv.zst\n"
             "```"
         ),
         sections={
             "notes": (
                 "Every analysis stage (`screen`, `type`, `assemble`) reads from positional `R1 [R2]` or `stdin` "
                 "and streams `.bacz` to `stdout` when piped, while refusing to write binary `.bacz` "
-                "to an interactive terminal if `-o` is omitted. Downstream commands automatically run earlier "
-                "stages when given raw FASTQ inputs."
+                "to an interactive terminal if `-o` is omitted. `kaptor tsv` exports one or more `.bacz` "
+                "archives directly to TSV/CSV or `stdout`."
             ),
             "tips": (
                 "Pass `--json` for structured output, `--dry-run` to validate arguments before running, "
