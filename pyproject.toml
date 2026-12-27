@@ -1,7 +1,7 @@
 [project]
 name = "kaptor"
 dynamic = ["version"]
-description = "Read-based surface-locus typing and mixture deconvolution."
+description = "Read-based in silico serotyping"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
@@ -91,8 +91,8 @@ packages = ["src/kaptor"]
 default-groups = ["dev"]
 
 [tool.uv.sources]
-baclib = { path = "../baclib", editable = true }
-pyclio = { path = "../clio", editable = true }
+baclib = { git = "https://github.com/tomdstanton/baclib.git", branch = "main" }
+pyclio = { git = "https://github.com/tomdstanton/clio.git", branch = "main" }
 
 [tool.ruff]
 line-length = 120

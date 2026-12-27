@@ -1,6 +1,6 @@
 ---
 title: kaptor
-description: "API-first Python library and CLI tool for read-based surface-locus typing and mixture deconvolution."
+description: "Command-line tool and Python library for typing bacterial K and O antigen loci directly from sequencing reads."
 author: Tom Stanton
 icon: lucide/package
 ---

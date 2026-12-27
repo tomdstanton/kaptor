@@ -1,7 +1,7 @@
 [project]
 site_url = "https://tomdstanton.github.io/kaptor/"
 site_name = "kaptor docs"
-site_description = "Read-based surface-locus typing and mixture deconvolution."
+site_description = "Read-based in silico serotyping"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton — kaptor"
 

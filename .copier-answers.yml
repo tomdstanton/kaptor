@@ -8,7 +8,7 @@ cli_mode: optional
 description: Read-based surface-locus typing and mixture deconvolution.
 github_owner: tomdstanton
 license: GPL-3.0-only
-local_sibling_sources: true
+local_sibling_sources: false
 module_name: kaptor
 package_name: kaptor
 project_name: kaptor

@@ -1,6 +1,6 @@
 <div align="center">
   <img alt="kaptor" src="docs/assets/logo.svg" width="557" height="150">
-  <p><b>Read-based surface-locus typing and mixture deconvolution</b></p>
+  <p><b>Read-based in silico serotyping</b></p>
   <p>
     <a href="https://github.com/tomdstanton/kaptor/actions/workflows/ci.yml"><img
     src="https://img.shields.io/github/actions/workflow/status/tomdstanton/kaptor/ci.yml?label=CI" alt="CI"></a>
@@ -17,109 +17,149 @@
 > [!CAUTION]
 > kaptor is currently under alpha-phase development. The Python API and CLI flags may change before 1.0.
 
-kaptor is an API-first Python 3.14+ library and command-line tool built on [baclib](https://github.com/tomdstanton/baclib) for **read-based surface-locus typing, quantitative mixture deconvolution, and targeted locus assembly**. It handles single-isolate and mixed-strain samples across single-end, paired-end, auto-detected interleaved, long-read, and hybrid datasets without assembling the whole sample first.
+kaptor is a command-line tool and Python library for typing bacterial capsule (K) and lipopolysaccharide (O) antigen loci directly from [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) sequencing reads, without assembling the whole genome first. It works on single isolates as well as mixed samples containing multiple strains or species, and can optionally assemble just the detected loci afterwards.
 
-## Why read-direct typing matters for mixtures
+## Why type from reads instead of assembling first?
 
-Surface polysaccharide loci share conserved flanking genes (`galF`, `ugd`, `gnd`, `rmlABCD`) across serotypes and closely related taxa. Whole-sample [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph) assemblers struggle whenever a sample contains more than one strain:
+Different serotypes and closely related species share conserved outer genes (`galF`, `ugd`, `gnd`, `rmlABCD`) around the serotype-specific genes in the middle of the locus (`wzy`, `wzx`). When a sample contains more than one strain, assembling the whole genome first causes three problems:
 
-- **Minor strains disappear:** low-depth alleles get clipped as tips or fall below solid [k-mer](https://en.wikipedia.org/wiki/K-mer) cutoffs before contigs are spelled.
-- **Shared flanks shatter graphs:** bubbles at conserved genes break long-range linkage between flanking regions and serotype-specific core genes (`wzy`, `wzx`, glycosyltransferases).
-- **Abundance is lost:** collapsed contigs cannot separate a 70/30 mixture of two serotypes or distinguish real mixed taxa from cross-mapping flanking genes.
+- **Low-abundance strains get dropped:** assemblers treat low-coverage reads from a minor strain as sequencing noise and discard them.
+- **Shared flanking genes break contigs apart:** when two strains share the same outer genes but differ in the middle, the assembler splits the locus into disconnected fragments.
+- **Strain proportions are lost:** assembled contigs cannot tell you whether two serotypes are present at 90% and 10% or 50% and 50%.
 
-kaptor avoids whole-genome assembly during typing. It screens and maps reads directly against co-indexed reference schemes in compiled [Rust](https://www.rust-lang.org/) kernels from baclib, resolves shared reads with competitive mixture deconvolution, and only runs targeted local assembly afterwards on the reads recruited to each called locus.
-
-## How kaptor works
-
-Every stage reads and writes self-contained `.bacz` archives (one stream in, one stream out) backed by [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) [NumPy](https://numpy.org/) columns and [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) compression, so stages compose over UNIX pipes or run directly from raw reads:
-
-- **Single-archive reference store (`kaptor db`):** compiles [Kaptive](https://github.com/klebgenomics/Kaptive) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) and [TOML](https://toml.io/) repositories into one indexed `~/.kaptor/databases.bacz` archive (`BatchStore` with one Row Group per database). Metadata queries read only lightweight columns, and typing loads either selected schemes or every installed scheme together.
-- **Bloom sieving and uncapped screening (`kaptor screen`):** streams [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) (`R1 [R2]`, auto-detected interleaved files, `--long`, or `stdin`) through a Rust [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) (`pair_mode="any"`) to discard off-target background reads before Python allocation, then runs uncapped minimizer equivalence-class deconvolution (`Pseudoaligner`) across all active databases and emits `ScreenHits` `.bacz`.
-- **Competitive typing and physical QC (`kaptor type`):** maps sieved reads against shortlisted candidates, estimates exposure-normalized locus abundances via [expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or [variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) with [Bayesian information criterion](https://en.wikipedia.org/wiki/Bayesian_information_criterion) pruning to remove chimeric mosaics and flanking noise, evaluates per-CDS coverage, operon junctions, interior structural breakpoints, and phased bacterial coding consequences (`Variants.csq`), and emits `LocusCalls` `.bacz` carrying recruited template+mate `Reads`.
-- **Targeted locus assembly (`kaptor assemble`):** builds per-locus bidirected compacted de Bruijn graphs from each call's recruited reads—base-space cDBG (`Assembler`) for short reads or homopolymer-compressed seed-space mDBG (`SeederAssembler`) for long reads, both with minor-depth bubble popping and safe omnitig walks—emitting [GFA](https://gfa-spec.github.io/GFA-spec/)-compatible `LocusAssemblies` `.bacz`.
-
-## Quality-control problem flags
-
-Each call reports a symbolic summary string matching Kaptive conventions:
-
-| Symbol | Flag | Meaning |
-| :---: | :--- | :--- |
-| `?` / `?N` | `FRAGMENTED` | Adjacent covered genes lack bridging read/mate junction support (`N` linked pieces). |
-| `-` | `MISSING_GENES` | One or more expected locus CDSs are absent or fall below minimum gene breadth. |
-| `+` | `UNEXPECTED_GENES` | Reserved flag for unexpected in-locus homologous genes. |
-| `*` | `NOVEL_GENES` | An intact expected gene translates below the database amino-acid identity threshold. |
-| `!` | `TRUNCATED_GENES` | Premature stop codon, frameshift, length truncation, or interior insertion breakpoint inside a CDS. |
-| `~` | `BREAKPOINTS` | High-fraction soft-clip or split-read breakpoint cluster inside the locus interior. |
-
-## Comparison with Kaptive
-
-kaptor uses Kaptive's curated `.gbk` and `.toml` reference repositories as its database blueprint, with a different execution model:
-
-- **Direct read typing vs. assembly-first:** Kaptive types pre-assembled [FASTA](https://en.wikipedia.org/wiki/FASTA_format) genomes one database at a time. kaptor types directly from raw short, long, or hybrid reads across all installed databases simultaneously, quantifying mixed serotypes and mixed taxa while keeping targeted locus assembly as an optional downstream stage.
-- **One `.bacz` archive vs. per-database pickles:** instead of separate Python [pickle](https://docs.python.org/3/library/pickle.html) caches per database, kaptor packs every installed scheme into `~/.kaptor/databases.bacz` with safe binary columns, $O(1)$ columnar metadata lookups, and atomic upserts.
-- **Current alpha scope:** kaptor currently emits `.bacz` stage streams, `--json` summaries, and GFA/FASTA exports through `BioIO`. Context-dependent phenotype modification rules (`Extra genes:` cassettes and inactive-gene overrides) and tabular TSV/PHA4GE exporters are deferred to a later release so typing and mixture deconvolution stabilize first.
+kaptor skips whole-genome assembly. It matches reads directly against all installed reference databases at once, works out which combination of loci and proportions best explains the reads, and only assembles the reads belonging to each detected locus if you ask for an assembly.
 
 ## Installation
 
 kaptor requires **Python 3.14+**.
 
-Install the standalone CLI tool globally with [uv](https://docs.astral.sh/uv/):
+Install the standalone command-line tool globally with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv tool install 'kaptor[cli]'
 ```
 
-Or add kaptor to a Python project or virtual environment:
+Or add kaptor to an existing Python project or virtual environment with uv or [pip](https://pip.pypa.io/):
 
 ```bash
-# Library only
-uv add kaptor
-
-# Library with CLI
+# Command-line tool and Python library
 uv add 'kaptor[cli]'
 # OR
 pip install 'kaptor[cli]'
+
+# Python library only
+uv add kaptor
 ```
 
 ## Quickstart
 
-### Command-line interface
+### Download reference databases
+
+Run `kaptor db add` once to download all official [Kaptive](https://github.com/klebgenomics/Kaptive) reference databases and save them into a single local file (`~/.kaptor/databases.bacz`). You can also install specific databases by name (such as `kpsc_k` and `kpsc_o`) and check what is installed with `kaptor db list`:
 
 ```bash
-# Install curated reference databases into ~/.kaptor/databases.bacz
+# Install all official reference databases
+kaptor db add
+
+# Or install only specific databases
 kaptor db add kpsc_k kpsc_o
+
+# Show installed databases
 kaptor db list
+```
 
-# Composable UNIX pipe (one .bacz stream in, one .bacz stream out)
-kaptor screen reads_R1.fastq.gz reads_R2.fastq.gz \
-  | tee screen.bacz \
-  | kaptor type | tee calls.bacz \
-  | kaptor assemble > assemblies.bacz
+### Type sequencing reads
 
-# Start at typing directly (interleaved pairs and long reads are auto-detected)
-kaptor type SRR6307304.fastq.gz -o calls.bacz --json
-kaptor type SRR6266393.fastq.gz -o long_calls.bacz --json
-kaptor type SRR6307304.fastq.gz --long SRR6266393.fastq.gz -o hybrid_calls.bacz
+Pass two files for paired-end short reads, or one file for single-end reads, interleaved paired-end reads, or [Oxford Nanopore](https://nanoporetech.com/) and [PacBio](https://www.pacb.com/) long reads. kaptor detects the read layout and read length automatically.
+
+By default, kaptor searches all installed databases at once. Passing `-o calls.bacz` saves the full results (locus calls, per-gene coverage, and the reads matching each locus) to a compact [baclib](https://github.com/tomdstanton/baclib) `.bacz` file, and adding `--json` prints a readable [JSON](https://en.wikipedia.org/wiki/JSON) summary of the calls in your terminal:
+
+```bash
+# Paired-end short reads
+kaptor type reads_R1.fastq.gz reads_R2.fastq.gz -o calls.bacz --json
+
+# Single-file short reads or Nanopore/PacBio long reads (auto-detected)
+kaptor type reads.fastq.gz -o calls.bacz --json
+
+# Hybrid short + long reads from the same sample
+kaptor type short_R1.fastq.gz short_R2.fastq.gz --long nanopore.fastq.gz -o calls.bacz --json
+
+# Search only specific databases instead of all installed ones
+kaptor type reads_R1.fastq.gz reads_R2.fastq.gz -d kpsc_k -d kpsc_o -o calls.bacz --json
+```
+
+### Assemble the detected loci (optional)
+
+Because `calls.bacz` keeps the reads that matched each called locus, `kaptor assemble` can assemble just those loci in less than a second without re-reading the original FASTQ files:
+
+```bash
 kaptor assemble calls.bacz -o assemblies.bacz
 ```
 
-### Python API
+If you prefer not to save intermediate files, you can also connect commands directly with a shell pipe (`|`):
+
+```bash
+kaptor type reads_R1.fastq.gz reads_R2.fastq.gz | kaptor assemble -o assemblies.bacz
+```
+
+### Load results and export sequences in Python
+
+You can inspect saved `.bacz` files or run the pipeline directly in Python, and export assembled locus sequences to [FASTA](https://en.wikipedia.org/wiki/FASTA_format) (`.fna`) or assembly graphs to [GFA](https://gfa-spec.github.io/GFA-spec/) (`.gfa`):
 
 ```python
 from baclib.io.auto import BioIO
-from kaptor.db import DatabaseManager
-from kaptor.pipeline import KaptorPipeline
+from kaptor.assemble import LocusAssemblies
+from kaptor.typing import LocusCalls
 
-dbs = DatabaseManager.resolve()
-pipe = KaptorPipeline(dbs=dbs)
-
-calls = pipe.run_type(["reads_R1.fastq.gz", "reads_R2.fastq.gz"])
-assemblies = pipe.assembler(calls)
-
+# Read saved CLI results
+calls = BioIO.read("calls.bacz", LocusCalls)
 for call in calls:
     print(call.db_keyword, call.locus, call.type_name, round(call.depth, 1), round(call.scheme_proportion, 3))
 
-# Export assembled locus graphs to GFA or spelled contigs to FASTA
-BioIO.write("loci.gfa", assemblies, fmt="gfa")
+# Export assembled locus contigs to FASTA and assembly graphs to GFA
+assemblies = BioIO.read("assemblies.bacz", LocusAssemblies)
 BioIO.write("loci.fna", assemblies.spelled_contigs(), fmt="fasta")
+BioIO.write("loci.gfa", assemblies, fmt="gfa")
 ```
+
+To run typing and assembly directly from Python without calling the CLI first:
+
+```python
+from kaptor.db import DatabaseManager
+from kaptor.pipeline import KaptorPipeline
+
+pipe = KaptorPipeline(dbs=DatabaseManager.resolve())
+calls = pipe.run_type(["reads_R1.fastq.gz", "reads_R2.fastq.gz"])
+assemblies = pipe.assembler(calls)
+```
+
+## Commands at a glance
+
+- `kaptor db`: download, update, list, inspect, or remove reference databases in `~/.kaptor/databases.bacz`.
+- `kaptor type`: type loci directly from FASTQ reads (short, long, or hybrid) and estimate each locus's depth and proportion in mixed samples.
+- `kaptor assemble`: assemble the reads that matched each called locus into `.bacz` locus assemblies.
+- `kaptor screen`: fast pre-filter to check which reference loci appear in a read set before running full typing.
+- `kaptor info`: show installed kaptor version and package details.
+
+## Quality-control flags
+
+Each locus call reports a short problem string following Kaptive's symbols:
+
+| Symbol | Meaning |
+| :---: | :--- |
+| `?` / `?N` | Expected genes were found, but reads do not link every neighbouring gene into one continuous piece (`N` separate pieces). |
+| `-` | One or more expected genes in the locus are missing or poorly covered. |
+| `+` | Reserved flag for extra homologous genes inside the locus. |
+| `*` | An expected gene is intact, but its protein sequence falls below the database identity cutoff (possible novel variant). |
+| `!` | An expected gene is broken by an early stop codon, frameshift, partial deletion, or insertion. |
+| `~` | Reads show a structural break or insertion inside the locus. |
+
+## How kaptor differs from Kaptive
+
+kaptor uses Kaptive's curated reference databases as its starting point, with a few practical differences:
+
+- **Reads instead of genome assemblies:** Kaptive takes one pre-assembled FASTA genome and checks one database at a time. kaptor works straight from raw short, long, or hybrid reads across all installed databases at once, reporting sequencing depth and relative proportions when more than one serotype is present.
+- **Built-in database manager:** `kaptor db add` downloads and updates all official Kaptive [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) databases in a single local file (`~/.kaptor/databases.bacz`), rather than creating separate Python [pickle](https://docs.python.org/3/library/pickle.html) cache files per database.
+- **Current alpha limitations:** kaptor currently writes `.bacz` result files and `--json` terminal summaries, with FASTA and GFA export through Python. Plain [TSV](https://en.wikipedia.org/wiki/Tab-separated_values) and PHA4GE summary tables and extra-gene phenotype rules are planned for a future release.
+
+See the [online documentation](https://tomdstanton.github.io/kaptor/) for full CLI options, benchmarks, and technical details on how the algorithms work.

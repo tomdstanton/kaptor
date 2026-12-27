@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use kaptor in your work, please cite it using the following metadata."
-title: "kaptor: Read-based surface-locus typing and mixture deconvolution."
+title: "Read-based in silico serotyping with kaptor"
 type: software
 authors:
   - name: "Tom Stanton"

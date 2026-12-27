@@ -25,6 +25,7 @@ coverage.xml
 pytest-report.xml
 .hypothesis/
 .pytest_cache/
+.benchmarks/
 .testmondata
 .ruff_cache/
 .mypy_cache/

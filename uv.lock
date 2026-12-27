@@ -12,55 +12,10 @@ resolution-markers = [
 
 [[package]]
 name = "baclib"
-source = { editable = "../baclib" }
+version = "0.0.2.dev9+gca8d47d7e"
+source = { git = "https://github.com/tomdstanton/baclib.git?branch=main#ca8d47d7ee2e7ba3c70a2f74ef4faaf0c55182ea" }
 dependencies = [
     { name = "numpy" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "numpy", specifier = ">=2.4" }]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "baclib" },
-    { name = "marimo", specifier = ">=0.26.1" },
-    { name = "markdown-exec", specifier = ">=1.14.0" },
-    { name = "mkdocstrings", extras = ["python"] },
-    { name = "prek" },
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "pytest-benchmark", specifier = ">=5.1.0" },
-    { name = "pytest-cov", specifier = ">=7.1.0" },
-    { name = "pytest-testmon", specifier = ">=2.1.0" },
-    { name = "pytest-xdist" },
-    { name = "ruff" },
-    { name = "ty" },
-    { name = "xy", specifier = ">=0.0.11" },
-    { name = "zensical", specifier = ">=0.0.46" },
-]
-docs = [
-    { name = "baclib" },
-    { name = "markdown-exec", specifier = ">=1.14.0" },
-    { name = "mkdocstrings", extras = ["python"] },
-    { name = "xy", specifier = ">=0.0.11" },
-    { name = "zensical", specifier = ">=0.0.46" },
-]
-lint = [
-    { name = "baclib" },
-    { name = "prek" },
-    { name = "ruff" },
-]
-test = [
-    { name = "baclib" },
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "pytest-benchmark", specifier = ">=5.1.0" },
-    { name = "pytest-cov", specifier = ">=7.1.0" },
-    { name = "pytest-testmon", specifier = ">=2.1.0" },
-    { name = "pytest-xdist" },
-]
-typing = [
-    { name = "baclib" },
-    { name = "ty" },
-    { name = "xy", specifier = ">=0.0.11" },
 ]
 
 [[package]]
@@ -267,10 +222,10 @@ typing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "baclib", editable = "../baclib" },
+    { name = "baclib", git = "https://github.com/tomdstanton/baclib.git?branch=main" },
     { name = "numpy", specifier = ">=2.4" },
-    { name = "pyclio", marker = "extra == 'all'", editable = "../clio" },
-    { name = "pyclio", marker = "extra == 'cli'", editable = "../clio" },
+    { name = "pyclio", marker = "extra == 'all'", git = "https://github.com/tomdstanton/clio.git?branch=main" },
+    { name = "pyclio", marker = "extra == 'cli'", git = "https://github.com/tomdstanton/clio.git?branch=main" },
 ]
 provides-extras = ["all", "cli"]
 
@@ -627,48 +582,8 @@ wheels = [
 
 [[package]]
 name = "pyclio"
-source = { editable = "../clio" }
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "markdown-exec", specifier = ">=1.14.0" },
-    { name = "mkdocstrings", extras = ["python"] },
-    { name = "prek" },
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "pytest-benchmark", specifier = ">=5.1.0" },
-    { name = "pytest-cov", specifier = ">=7.1.0" },
-    { name = "pytest-testmon", specifier = ">=2.1.0" },
-    { name = "pytest-xdist" },
-    { name = "ruff" },
-    { name = "ty" },
-    { name = "xy", specifier = ">=0.0.11" },
-    { name = "zensical", specifier = ">=0.1.5" },
-]
-docs = [
-    { name = "markdown-exec", specifier = ">=1.14.0" },
-    { name = "mkdocstrings", extras = ["python"] },
-    { name = "xy", specifier = ">=0.0.11" },
-    { name = "zensical", specifier = ">=0.1.5" },
-]
-lint = [
-    { name = "prek" },
-    { name = "ruff" },
-]
-test = [
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "pytest-benchmark", specifier = ">=5.1.0" },
-    { name = "pytest-cov", specifier = ">=7.1.0" },
-    { name = "pytest-testmon", specifier = ">=2.1.0" },
-    { name = "pytest-xdist" },
-]
-typing = [
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "pytest-benchmark", specifier = ">=5.1.0" },
-    { name = "ty" },
-    { name = "xy", specifier = ">=0.0.11" },
-]
+version = "0.0.4"
+source = { git = "https://github.com/tomdstanton/clio.git?branch=main#dd9ecd2d34b527dca4d5c2c521c605041c42b63e" }
 
 [[package]]
 name = "pygments"
