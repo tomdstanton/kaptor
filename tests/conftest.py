@@ -1,13 +1,15 @@
-"""Deterministic synthetic multi-database GenBank fixtures and paired/long-read simulators."""
+"""Deterministic synthetic multi-database GenBank fixtures backed by `baclib`'s `ReadSimulator`."""
 
-import gzip
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from baclib.seq.reads import PairOrientation, ReadChemistry, Reads
+from baclib.seq.models import Seqs
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.models import Reads
+from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.db import DatabaseCompiler, Databases
 
@@ -16,18 +18,10 @@ SENSE_CODONS: tuple[bytes, ...] = tuple(
     b"ATT ATC CTG TTA AAA AAG ATG TTT TTC CCG TCT TCC ACT ACC TGG TAT TAC GTT GTC GTG".split()
 )
 
-RC_TABLE = bytes.maketrans(b"ACGTacgt", b"TGCAtgca")
-
-
-def revcomp(seq: bytes) -> bytes:
-    """Return reverse-complement of a DNA byte sequence."""
-    return seq.translate(RC_TABLE)[::-1]
-
 
 def make_dna(length: int, seed: int) -> bytes:
-    """Generate deterministic random DNA of exact `length`."""
-    rng = np.random.default_rng(seed)
-    return np.frombuffer(b"ACGT", dtype=np.uint8)[rng.integers(0, 4, size=length)].tobytes()
+    """Generate deterministic random DNA of exact `length` via `Seqs.random`."""
+    return bytes(Seqs.random(n_seqs=1, length=length, rng=seed)[0].seq)
 
 
 def make_orf(length_aa: int, seed: int) -> bytes:
@@ -179,60 +173,20 @@ def simulate_paired_reads(
     insert_len: int = 320,
     seed: int = 11,
 ) -> Reads:
-    """Simulate deterministic FR paired-end `Reads` at target fold-depth per template sequence."""
-    rng = np.random.default_rng(seed)
-    r1_ids: list[bytes] = []
-    r2_ids: list[bytes] = []
-    r1_seqs: list[bytes] = []
-    r2_seqs: list[bytes] = []
-    q_str = b"I" * read_len
-    frag_idx = 0
-    for seq, depth in templates:
-        if depth <= 0.0 or len(seq) < read_len:
-            continue
-        eff_ins = min(insert_len, len(seq))
-        n_pairs = max(1, int(round(len(seq) * depth / (2.0 * read_len))))
-        max_start = max(1, len(seq) - eff_ins + 1)
-        starts = np.linspace(0, max_start - 1, num=n_pairs, dtype=np.int32)
-        jitter = rng.integers(-8, 9, size=n_pairs)
-        starts = np.clip(starts + jitter, 0, max_start - 1)
-        for st in starts.tolist():
-            frag = seq[st : st + eff_ins]
-            r1 = frag[:read_len]
-            r2 = revcomp(frag[-read_len:])
-            r1_ids.append(f"f{frag_idx}/1".encode())
-            r2_ids.append(f"f{frag_idx}/2".encode())
-            r1_seqs.append(r1)
-            r2_seqs.append(r2)
-            frag_idx += 1
-    if not r1_ids:
+    """Simulate deterministic FR paired-end Illumina `Reads` at target fold-depth via `ReadSimulator`."""
+    active = [(seq, float(depth)) for seq, depth in templates if depth > 0.0 and len(seq) >= read_len]
+    if not active:
         return Reads.empty()
-    b1 = Reads.from_parts(r1_ids, r1_seqs, [q_str] * len(r1_ids), phred_offset=33)
-    b2 = Reads.from_parts(r2_ids, r2_seqs, [q_str] * len(r2_ids), phred_offset=33)
-    return Reads.from_paired(b1, b2, orientation=PairOrientation.FR, chemistry=ReadChemistry.ILLUMINA)
-
-
-def write_paired_fastq(
-    reads: Reads,
-    r1_path: Path,
-    r2_path: Path | None = None,
-    *,
-    gzip_out: bool = False,
-) -> None:
-    """Write paired `Reads` to dual R1/R2 FASTQ files or a single interleaved FASTQ file."""
-
-    def _fmt(r: Any) -> bytes:
-        q = bytes((r.qual.astype(np.uint8) + 33).tobytes())
-        return b"@" + bytes(r.id) + b"\n" + bytes(r.seq) + b"\n+\n" + q + b"\n"
-
-    if r2_path is None:
-        payload = b"".join(_fmt(reads[i]) for i in range(len(reads)))
-        r1_path.write_bytes(gzip.compress(payload) if gzip_out else payload)
-        return
-    p1 = b"".join(_fmt(reads[i]) for i in range(0, len(reads), 2))
-    p2 = b"".join(_fmt(reads[i]) for i in range(1, len(reads), 2))
-    r1_path.write_bytes(gzip.compress(p1) if gzip_out else p1)
-    r2_path.write_bytes(gzip.compress(p2) if gzip_out else p2)
+    seqs = Seqs.from_parts([f"tpl_{i}".encode() for i in range(len(active))], [s for s, _ in active])
+    sim = ReadSimulator(
+        error_model=ErrorModel.ILLUMINA,
+        coverage=1.0,
+        read_length=read_len,
+        insert_mean=float(insert_len),
+        insert_std=16.0,
+        seed=seed,
+    )
+    return sim(seqs, weights=[d for _, d in active])
 
 
 @pytest.fixture(scope="session")

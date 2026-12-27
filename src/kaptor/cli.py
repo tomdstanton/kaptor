@@ -1,19 +1,13 @@
 r"""Command-line interface for kaptor powered by [pyclio](https://github.com/tomdstanton/clio).
 
-Provides composable one-stream-in, one-stream-out `.bacz` pipeline subcommands registered on
-[`App.CLI`][kaptor.cli.App]:
+Provides composable commands registered on [`App.CLI`][kaptor.cli.App]:
 
-- [`Db`][kaptor.cli.Db] (`kaptor db`): manage the `~/.kaptor/databases.bacz` reference store
-  (`list`/`ls`, `add`/`install`, `update`, `remove`/`rm`, `reset`, `info`).
-- [`Screen`][kaptor.cli.Screen] (`kaptor screen`): Stage-1 Bloom sieving and uncapped seed screening
-  emitting `ScreenHits` `.bacz`.
-- [`Type`][kaptor.cli.Type] (`kaptor type`): Stage-2 competitive deconvolution and physical QC
-  emitting `LocusCalls` `.bacz`.
-- [`Assemble`][kaptor.cli.Assemble] (`kaptor assemble`): Stage-3 targeted bidirected cDBG/mDBG
-  assembly emitting `LocusAssemblies` `.bacz`.
-- [`Tsv`][kaptor.cli.Tsv] (`kaptor tsv`): export one or more `.bacz` archives to TSV/CSV or
-  `stdout`.
-- [`Info`][kaptor.cli.Info] (`kaptor info`): display package metadata and version details.
+- [`Db`][kaptor.cli.Db] (`kaptor db`): download, update, list, or remove reference databases.
+- [`Screen`][kaptor.cli.Screen] (`kaptor screen`): quickly check reads for candidate loci.
+- [`Type`][kaptor.cli.Type] (`kaptor type`): identify K and O antigen loci and strain proportions.
+- [`Assemble`][kaptor.cli.Assemble] (`kaptor assemble`): assemble the reads matching each detected locus.
+- [`Tsv`][kaptor.cli.Tsv] (`kaptor tsv`): convert `.bacz` result files into TSV or CSV tables.
+- [`Info`][kaptor.cli.Info] (`kaptor info`): display installed version and package details.
 """
 
 import sys
@@ -37,7 +31,7 @@ from clio.command import Command, CommandGroup
 
 from kaptor.assemble import LocusAssembler
 from kaptor.db import DatabaseManager, Databases
-from kaptor.pipeline import KaptorPipeline, ReadIngestor, StageEvent
+from kaptor.pipeline import KaptorPipeline, ReadIngestor, StepEvent
 from kaptor.screen import ReadScreener
 from kaptor.tsv import KaptorTsv
 from kaptor.typing import LocusTyper
@@ -86,10 +80,10 @@ class _CliShared:
         return AgentResult._ACTIVE_MESSAGE_SINK.get() is not None
 
     @staticmethod
-    def emit_stage(cli: Cli | None, stage: StageEvent) -> None:
+    def emit_step(cli: Cli | None, event: StepEvent) -> None:
         if cli is not None:
-            metrics_str = ", ".join(f"{k}={v}" for k, v in stage.metrics.items())
-            cli.msg(f"  {Colors.cyan(stage.stage):<14} {stage.elapsed_s * 1000:7.1f} ms  ({metrics_str})")
+            metrics_str = ", ".join(f"{k}={v}" for k, v in event.metrics.items())
+            cli.msg(f"  {Colors.cyan(event.step):<14} {event.elapsed_s * 1000:7.1f} ms  ({metrics_str})")
 
     @staticmethod
     def emit_box(cli: Cli | None, title: str, lines: Sequence[str], *, enabled: bool) -> None:
@@ -105,7 +99,7 @@ class _CliShared:
         *,
         is_verbose: bool,
         is_stdout: bool = False,
-    ) -> Generator[tuple[Callable[[str], None] | None, Callable[[StageEvent], None] | None]]:
+    ) -> Generator[tuple[Callable[[str], None] | None, Callable[[StepEvent], None] | None]]:
         use_spinner = (
             cli is not None
             and not is_stdout
@@ -115,19 +109,19 @@ class _CliShared:
             and sys.stderr.isatty()
         )
         if not use_spinner:
-            yield None, (lambda ev: cls.emit_stage(cli, ev)) if is_verbose else None
+            yield None, (lambda ev: cls.emit_step(cli, ev)) if is_verbose else None
             return
         assert cli is not None
         with cli.spinner(initial) as sp:
 
-            def _on_stage(ev: StageEvent) -> None:
+            def _on_step(ev: StepEvent) -> None:
                 if is_verbose:
                     sys.stderr.write("\r\033[2K")
                     sys.stderr.flush()
-                    cls.emit_stage(cli, ev)
-                sp.update(f"{ev.stage} · complete")
+                    cls.emit_step(cli, ev)
+                sp.update(f"{ev.step} · complete")
 
-            yield sp.update, _on_stage
+            yield sp.update, _on_step
 
     @staticmethod
     def resolve_dbs(db: Sequence[str], store: Path | None) -> Databases:
@@ -136,7 +130,7 @@ class _CliShared:
 
 @final
 class DbList(Command):
-    r"""List installed and available databases in one unified status table."""
+    r"""List installed and available reference databases."""
 
     name = "list"
     aliases = ("ls",)
@@ -144,14 +138,14 @@ class DbList(Command):
     def __call__(
         self,
         *,
-        installed: Annotated[bool, Arg(help="Show only databases installed in `databases.bacz`.")] = False,
-        available: Annotated[bool, Arg(help="Show only registered databases not yet installed.")] = False,
+        installed: Annotated[bool, Arg(help="Show only databases currently installed.")] = False,
+        available: Annotated[bool, Arg(help="Show only official databases not yet installed.")] = False,
         store: Annotated[
             Path | None,
-            Arg(help="Optional `databases.bacz` archive path overriding `$KAPTOR_DB`."),
+            Arg(help="Path to a custom `databases.bacz` file (overrides `$KAPTOR_DB`)."),
         ] = None,
     ) -> list[dict[str, Any]]:
-        r"""Inspect installed and registered databases via columnar metadata reads."""
+        r"""List installed and official reference databases."""
         rows = DatabaseManager.status_table(store_path=store, installed_only=installed, available_only=available)
         if not _CliShared.is_json_capture():
             if not rows:
@@ -179,7 +173,7 @@ class DbList(Command):
 
 @final
 class DbAdd(Command):
-    r"""Install official database keywords, local `.gbk`/`.bacz` files, or GitHub `owner/repo/db[@branch]` specs."""
+    r"""Download official reference databases, GitHub repositories, or local GenBank files."""
 
     name = "add"
     aliases = ("install",)
@@ -188,14 +182,17 @@ class DbAdd(Command):
         self,
         targets: Annotated[
             tuple[str, ...] | list[str],
-            Arg(positional=True, help="Keyword(s), `all`, `.gbk`/`.bacz` path(s), or `owner/repo/db[@branch]`."),
+            Arg(
+                positional=True,
+                help="Database name(s), `all`, local `.gbk`/`.bacz` file(s), or `owner/repo/db[@branch]`.",
+            ),
         ] = ("all",),
         *,
-        branch: Annotated[str, Arg(short="-b", help="Git branch for remote `owner/repo/db` specs.")] = "main",
-        force: Annotated[bool, Arg(help="Re-download and recompile even when already up-to-date.")] = False,
-        store: Annotated[Path | None, Arg(help="Target `databases.bacz` archive path.")] = None,
+        branch: Annotated[str, Arg(short="-b", help="Git branch for remote `owner/repo/db` databases.")] = "main",
+        force: Annotated[bool, Arg(help="Re-download and rebuild even when already up to date.")] = False,
+        store: Annotated[Path | None, Arg(help="Path to a custom `databases.bacz` file.")] = None,
     ) -> dict[str, Any]:
-        r"""Compile and atomically upsert databases into `databases.bacz`."""
+        r"""Download and save reference databases into `databases.bacz`."""
         t0 = time.perf_counter()
         is_verbose = self.cli is not None and self.cli.verbose
         with _CliShared.live_status(self.cli, "db add · fetching and compiling databases...", is_verbose=is_verbose):
@@ -215,7 +212,7 @@ class DbAdd(Command):
 
 @final
 class DbUpdate(Command):
-    r"""Check installed databases against upstream TOML versions and upsert newer releases."""
+    r"""Download newer versions of installed reference databases."""
 
     name = "update"
 
@@ -223,13 +220,13 @@ class DbUpdate(Command):
         self,
         keywords: Annotated[
             tuple[str, ...] | list[str],
-            Arg(positional=True, help="Installed keyword(s) to update."),
+            Arg(positional=True, help="Installed database name(s) to update (default: `all`)."),
         ] = ("all",),
         *,
-        force: Annotated[bool, Arg(help="Re-download and recompile even when already up-to-date.")] = False,
-        store: Annotated[Path | None, Arg(help="Target `databases.bacz` archive path.")] = None,
+        force: Annotated[bool, Arg(help="Re-download and rebuild even when already up to date.")] = False,
+        store: Annotated[Path | None, Arg(help="Path to a custom `databases.bacz` file.")] = None,
     ) -> dict[str, Any]:
-        r"""Update installed databases inside `databases.bacz`."""
+        r"""Check for newer versions and update installed databases."""
         t0 = time.perf_counter()
         is_verbose = self.cli is not None and self.cli.verbose
         with _CliShared.live_status(self.cli, "db update · checking upstream versions...", is_verbose=is_verbose):
@@ -246,7 +243,7 @@ class DbUpdate(Command):
 
 @final
 class DbRemove(Command):
-    r"""Remove installed database keyword(s) from `databases.bacz` (or `--all` to wipe the archive)."""
+    r"""Remove installed reference databases by name (or `--all` to remove everything)."""
 
     name = "remove"
     aliases = ("rm",)
@@ -255,13 +252,13 @@ class DbRemove(Command):
         self,
         keywords: Annotated[
             tuple[str, ...] | list[str],
-            Arg(positional=True, help="Installed database keyword(s) to remove."),
+            Arg(positional=True, help="Installed database name(s) to remove."),
         ] = (),
         *,
-        all_dbs: Annotated[bool, Arg(short="--all", help="Delete the entire `databases.bacz` archive.")] = False,
-        store: Annotated[Path | None, Arg(help="Target `databases.bacz` archive path.")] = None,
+        all_dbs: Annotated[bool, Arg(short="--all", help="Delete the entire `databases.bacz` file.")] = False,
+        store: Annotated[Path | None, Arg(help="Path to a custom `databases.bacz` file.")] = None,
     ) -> dict[str, Any]:
-        r"""Remove database entries by keyword or wipe the archive."""
+        r"""Remove installed databases or delete the database file."""
         remaining = DatabaseManager.remove(list(keywords), all_dbs=all_dbs, store_path=store)
         summary = {
             "store": str(DatabaseManager.default_path(store)),
@@ -274,16 +271,16 @@ class DbRemove(Command):
 
 @final
 class DbReset(Command):
-    r"""Delete the local `databases.bacz` archive."""
+    r"""Delete the local `databases.bacz` reference database file."""
 
     name = "reset"
 
     def __call__(
         self,
         *,
-        store: Annotated[Path | None, Arg(help="Target `databases.bacz` archive path.")] = None,
+        store: Annotated[Path | None, Arg(help="Path to a custom `databases.bacz` file.")] = None,
     ) -> dict[str, Any]:
-        r"""Remove the local database archive file."""
+        r"""Delete the local reference database file."""
         path = DatabaseManager.default_path(store)
         DatabaseManager.reset(store_path=path)
         if self.cli is not None and not _CliShared.is_json_capture():
@@ -293,7 +290,7 @@ class DbReset(Command):
 
 @final
 class DbInfo(Command):
-    r"""Display detailed metadata, thresholds, DOIs, and locus counts for installed databases."""
+    r"""Show version, organism, identity cutoff, and citation details for installed databases."""
 
     name = "info"
 
@@ -301,12 +298,12 @@ class DbInfo(Command):
         self,
         keywords: Annotated[
             tuple[str, ...] | list[str],
-            Arg(positional=True, help="Optional subset of installed keywords to display."),
+            Arg(positional=True, help="Optional database name(s) to inspect."),
         ] = (),
         *,
-        store: Annotated[Path | None, Arg(help="Target `databases.bacz` archive path.")] = None,
+        store: Annotated[Path | None, Arg(help="Path to a custom `databases.bacz` file.")] = None,
     ) -> list[dict[str, Any]]:
-        r"""Inspect detailed metadata rows for installed or requested databases."""
+        r"""Show detailed metadata for installed reference databases."""
         rows = DatabaseManager.metadata_table(store_path=store)
         if keywords:
             wanted = set(keywords)
@@ -327,7 +324,7 @@ class DbInfo(Command):
 
 @final
 class Db(CommandGroup):
-    r"""Manage single-archive `~/.kaptor/databases.bacz` reference databases."""
+    r"""Download, update, list, or remove reference databases."""
 
     name = "db"
     subcommands = (DbList, DbAdd, DbUpdate, DbRemove, DbReset, DbInfo)
@@ -335,7 +332,7 @@ class Db(CommandGroup):
 
 @final
 class Screen(Command):
-    r"""Stage 1: Bloom-sieve reads and shortlist candidate loci into a `ScreenHits` `.bacz` stream."""
+    r"""Quickly check sequencing reads for matching candidate loci."""
 
     name = "screen"
 
@@ -343,7 +340,11 @@ class Screen(Command):
         self,
         inputs: Annotated[
             tuple[Path, ...] | list[Path],
-            Arg(positional=True, block_tty="stdin", help="FASTQ `R1 [R2]`, `.bacz` `Reads`, or `-` for stdin."),
+            Arg(
+                positional=True,
+                block_tty="stdin",
+                help="Input sequencing reads (`R1 [R2]` FASTQ or `.bacz`), or `-` to read from a pipe.",
+            ),
         ] = (),
         *,
         output: Annotated[
@@ -352,7 +353,7 @@ class Screen(Command):
                 short="-o",
                 group="Outputs",
                 block_tty="stdout",
-                help="Stage-1 `ScreenHits` `.bacz` path, or `-` for stdout.",
+                help="Output `.bacz` file for candidate matches, or `-` to write to a pipe.",
             ),
         ] = Path("-"),
         long: Annotated[
@@ -360,25 +361,27 @@ class Screen(Command):
             Arg(
                 group="Inputs",
                 block_tty="stdin",
-                help="Optional long-read FASTQ, FASTA, or `.bacz` input (standalone or hybrid).",
+                help="Optional long-read FASTQ, FASTA, or `.bacz` file (standalone or combined with short reads).",
             ),
         ] = None,
         interleaved: Annotated[
             Literal["auto", "true", "false"],
-            Arg(group="Inputs", help="Single-file interleaved paired-end detection mode."),
+            Arg(group="Inputs", help="Whether a single FASTQ file contains interleaved paired-end reads."),
         ] = "auto",
         db: Annotated[
             tuple[str, ...] | list[str],
-            Arg(short="-d", group="Databases", help="Database keyword(s), `.gbk`, or `.bacz` archive to search."),
+            Arg(short="-d", group="Databases", help="Database name(s) or `.gbk`/`.bacz` file(s) to search."),
         ] = (),
-        store: Annotated[Path | None, Arg(group="Databases", help="Override `databases.bacz` store path.")] = None,
-        sample: Annotated[str | None, Arg(short="-s", group="Inputs", help="Explicit sample identifier.")] = None,
+        store: Annotated[Path | None, Arg(group="Databases", help="Path to a custom `databases.bacz` file.")] = None,
+        sample: Annotated[
+            str | None, Arg(short="-s", group="Inputs", help="Sample name recorded in the output.")
+        ] = None,
         solver: Annotated[
             Literal["em", "vb"],
-            Arg(group="Screening", help="Stage-1 sparse deconvolution solver."),
+            Arg(group="Screening", help="Method used to estimate candidate proportions (`em` or `vb`)."),
         ] = "em",
     ) -> dict[str, Any]:
-        r"""Run Stage-1 Bloom sieving and screening and stream `ScreenHits` `.bacz` to `output`."""
+        r"""Pre-filter reads and save candidate locus matches to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
         is_verbose = self.cli is not None and self.cli.verbose
@@ -387,16 +390,16 @@ class Screen(Command):
         pipe = KaptorPipeline(dbs=dbs, screener=ReadScreener(solver=eff_solver))
         with _CliShared.live_status(
             self.cli,
-            "screen · sieving and screening reads...",
+            "screen · finding candidate loci...",
             is_verbose=is_verbose,
             is_stdout=_CliShared.is_stdout(output),
-        ) as (on_prog, on_stg):
+        ) as (on_prog, on_stp):
             hits = pipe.run_screen(
                 eff_inputs,
                 long_reads=long,
                 sample=sample,
                 interleaved=_CliShared.INTERLEAVED_MAP[interleaved],
-                on_stage=on_stg,
+                on_step=on_stp,
             )
             if on_prog is not None:
                 on_prog(f"saving · writing {output}...")
@@ -426,7 +429,7 @@ class Screen(Command):
 
 @final
 class Type(Command):
-    r"""Stage 2: Type and deconvolve surface loci into a `LocusCalls` `.bacz` stream."""
+    r"""Identify K and O antigen loci and strain proportions directly from sequencing reads."""
 
     name = "type"
 
@@ -437,7 +440,7 @@ class Type(Command):
             Arg(
                 positional=True,
                 block_tty="stdin",
-                help="Stage-1 `ScreenHits` `.bacz`, `Reads` `.bacz`, FASTQ `R1 [R2]`, or `-` for stdin.",
+                help="Input sequencing reads (`R1 [R2]` FASTQ), saved `screen` results (`.bacz`), or `-` to read from a pipe.",
             ),
         ] = (),
         *,
@@ -447,7 +450,7 @@ class Type(Command):
                 short="-o",
                 group="Outputs",
                 block_tty="stdout",
-                help="Stage-2 `LocusCalls` `.bacz` path, or `-` for stdout.",
+                help="Output `.bacz` file for locus calls and matched reads, or `-` to write to a pipe.",
             ),
         ] = Path("-"),
         long: Annotated[
@@ -455,32 +458,38 @@ class Type(Command):
             Arg(
                 group="Inputs",
                 block_tty="stdin",
-                help="Optional long-read FASTQ, FASTA, or `.bacz` input (standalone or hybrid).",
+                help="Optional long-read FASTQ, FASTA, or `.bacz` file (standalone or combined with short reads).",
             ),
         ] = None,
         interleaved: Annotated[
             Literal["auto", "true", "false"],
-            Arg(group="Inputs", help="Single-file interleaved paired-end detection mode."),
+            Arg(group="Inputs", help="Whether a single FASTQ file contains interleaved paired-end reads."),
         ] = "auto",
         db: Annotated[
             tuple[str, ...] | list[str],
-            Arg(short="-d", group="Databases", help="Database keyword(s), `.gbk`, or `.bacz` archive to search."),
+            Arg(short="-d", group="Databases", help="Database name(s) or `.gbk`/`.bacz` file(s) to search."),
         ] = (),
-        store: Annotated[Path | None, Arg(group="Databases", help="Override `databases.bacz` store path.")] = None,
-        sample: Annotated[str | None, Arg(short="-s", group="Inputs", help="Explicit sample identifier.")] = None,
+        store: Annotated[Path | None, Arg(group="Databases", help="Path to a custom `databases.bacz` file.")] = None,
+        sample: Annotated[
+            str | None, Arg(short="-s", group="Inputs", help="Sample name recorded in the output.")
+        ] = None,
         solver: Annotated[
             Literal["em", "vb"],
-            Arg(group="Typing", help="Competitive deconvolution solver."),
+            Arg(group="Typing", help="Method used to estimate mixed-strain proportions (`em` or `vb`)."),
         ] = "em",
         min_completeness: Annotated[
-            float, Arg(group="Typing", help="Minimum expected-gene completeness for `Typeable`.")
+            float,
+            Arg(group="Typing", help="Minimum fraction of expected locus genes (0 to 1) required for `Typeable`."),
         ] = 0.5,
-        min_depth: Annotated[float, Arg(group="Typing", help="Minimum mean sequencing depth to retain a call.")] = 1.0,
+        min_depth: Annotated[
+            float, Arg(group="Typing", help="Minimum average read depth required to report a call.")
+        ] = 1.0,
         allow_below_threshold: Annotated[
-            bool, Arg(group="Typing", help="Allow expected genes below `id_threshold` to remain `Typeable`.")
+            bool,
+            Arg(group="Typing", help="Keep calls `Typeable` even when a gene falls below the protein identity cutoff."),
         ] = False,
     ) -> dict[str, Any]:
-        r"""Run Stage-2 competitive typing/deconvolution and stream `LocusCalls` `.bacz` to `output`."""
+        r"""Type loci from sequencing reads and save locus calls to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
         is_verbose = self.cli is not None and self.cli.verbose
@@ -495,16 +504,16 @@ class Type(Command):
         pipe = KaptorPipeline(dbs=dbs, screener=typer.screener, typer=typer)
         with _CliShared.live_status(
             self.cli,
-            "type · deconvolving and typing surface loci...",
+            "type · typing loci from reads...",
             is_verbose=is_verbose,
             is_stdout=_CliShared.is_stdout(output),
-        ) as (on_prog, on_stg):
+        ) as (on_prog, on_stp):
             calls = pipe.run_type(
                 eff_inputs,
                 long_reads=long,
                 sample=sample,
                 interleaved=_CliShared.INTERLEAVED_MAP[interleaved],
-                on_stage=on_stg,
+                on_step=on_stp,
             )
             if on_prog is not None:
                 on_prog(f"saving · writing {output}...")
@@ -550,7 +559,7 @@ class Type(Command):
 
 @final
 class Assemble(Command):
-    r"""Stage 3: Assemble recruited locus templates into a `LocusAssemblies` `.bacz` graph stream."""
+    r"""Assemble the reads matching each detected locus."""
 
     name = "assemble"
 
@@ -561,7 +570,7 @@ class Assemble(Command):
             Arg(
                 positional=True,
                 block_tty="stdin",
-                help="Stage-2 `LocusCalls` `.bacz`, Stage-1 `ScreenHits` `.bacz`, FASTQ `R1 [R2]`, or `-` for stdin.",
+                help="Saved `type` calls (`.bacz`), `screen` results (`.bacz`), FASTQ `R1 [R2]`, or `-` to read from a pipe.",
             ),
         ] = (),
         *,
@@ -571,52 +580,54 @@ class Assemble(Command):
                 short="-o",
                 group="Outputs",
                 block_tty="stdout",
-                help="Stage-3 `LocusAssemblies` `.bacz` path, or `-` for stdout.",
+                help="Output `.bacz` file for assembled locus graphs, or `-` to write to a pipe.",
             ),
         ] = Path("-"),
         mode: Annotated[
             Literal["auto", "short", "long"],
-            Arg(group="Assembly", help="Assembly regime selecting short-read cDBG or long-read mDBG."),
+            Arg(group="Assembly", help="Choose short-read or long-read assembly (`auto`, `short`, `long`)."),
         ] = "auto",
-        assembler: Annotated[Assembler, Arg(group="Short-Read cDBG Assembly")] = _CliShared.DEFAULT_ASSEMBLER,
-        mdbg: Annotated[SeederAssembler, Arg(prefix="mdbg", group="Long-Read mDBG Assembly")] = _CliShared.DEFAULT_MDBG,
+        assembler: Annotated[Assembler, Arg(group="Short-Read Assembly")] = _CliShared.DEFAULT_ASSEMBLER,
+        mdbg: Annotated[SeederAssembler, Arg(prefix="mdbg", group="Long-Read Assembly")] = _CliShared.DEFAULT_MDBG,
         long: Annotated[
             Path | None,
             Arg(
                 group="Inputs",
                 block_tty="stdin",
-                help="Optional long-read FASTQ, FASTA, or `.bacz` input when starting from raw reads.",
+                help="Optional long-read FASTQ, FASTA, or `.bacz` file when starting from raw reads.",
             ),
         ] = None,
         interleaved: Annotated[
             Literal["auto", "true", "false"],
-            Arg(group="Inputs", help="Single-file interleaved paired-end detection mode."),
+            Arg(group="Inputs", help="Whether a single FASTQ file contains interleaved paired-end reads."),
         ] = "auto",
         db: Annotated[
             tuple[str, ...] | list[str],
-            Arg(short="-d", group="Databases", help="Database spec(s) used only when running from raw reads/screen."),
+            Arg(short="-d", group="Databases", help="Database name(s) or files used when starting from raw reads."),
         ] = (),
-        store: Annotated[Path | None, Arg(group="Databases", help="Override `databases.bacz` store path.")] = None,
-        sample: Annotated[str | None, Arg(short="-s", group="Inputs", help="Explicit sample identifier.")] = None,
+        store: Annotated[Path | None, Arg(group="Databases", help="Path to a custom `databases.bacz` file.")] = None,
+        sample: Annotated[
+            str | None, Arg(short="-s", group="Inputs", help="Sample name recorded in the output.")
+        ] = None,
     ) -> dict[str, Any]:
-        r"""Run Stage-3 targeted bidirected cDBG/mDBG assembly and stream `LocusAssemblies` `.bacz` to `output`."""
+        r"""Assemble matched locus reads and save locus assembly graphs to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
         is_verbose = self.cli is not None and self.cli.verbose
         pipe = KaptorPipeline(assembler=LocusAssembler(assembler=assembler, mdbg=mdbg, mode=mode))
         with _CliShared.live_status(
             self.cli,
-            "assemble · building locus cDBG graphs...",
+            "assemble · building locus assemblies...",
             is_verbose=is_verbose,
             is_stdout=_CliShared.is_stdout(output),
-        ) as (on_prog, on_stg):
+        ) as (on_prog, on_stp):
             asm = pipe.run_assemble(
                 eff_inputs,
                 long_reads=long,
                 db_resolver=lambda: _CliShared.resolve_dbs(db, store),
                 sample=sample,
                 interleaved=_CliShared.INTERLEAVED_MAP[interleaved],
-                on_stage=on_stg,
+                on_step=on_stp,
             )
             if on_prog is not None:
                 on_prog(f"saving · writing {output}...")
@@ -646,7 +657,7 @@ class Assemble(Command):
 
 @final
 class Tsv(Command):
-    r"""Export one or more kaptor `.bacz` archives to a TSV/CSV file or stdout (`-`)."""
+    r"""Convert one or more `.bacz` result files into a TSV or CSV table."""
 
     name = "tsv"
 
@@ -657,7 +668,7 @@ class Tsv(Command):
             Arg(
                 positional=True,
                 block_tty="stdin",
-                help="One or more `.bacz` archives (`calls`, `screen`, `assemblies`, `databases`), or `-` for stdin.",
+                help="One or more `.bacz` files (`calls`, `screen`, `assemblies`, `databases`), or `-` to read from a pipe.",
             ),
         ] = (),
         *,
@@ -666,7 +677,7 @@ class Tsv(Command):
             Arg(
                 short="-o",
                 group="Outputs",
-                help="Output TSV/CSV path, or `-` for stdout (`.gz`/`.bz2`/`.xz`/`.zst`).",
+                help="Output TSV/CSV file (`.gz`/`.bz2`/`.xz`/`.zst` supported), or `-` to print to stdout.",
             ),
         ] = Path("-"),
         table: Annotated[
@@ -674,22 +685,26 @@ class Tsv(Command):
             Arg(
                 short="-t",
                 group="Table Selection",
-                help="Table view (`calls`, `hits`, `loci`, `unitigs`, `links`, `databases`).",
+                help="Table to export (`calls`, `hits`, `loci`, `unitigs`, `links`, `databases`).",
             ),
         ] = None,
         columns: Annotated[
             list[str] | None,
-            Arg(short="-c", group="Formatting", help="Subset or reorder columns (repeatable or comma-separated)."),
+            Arg(
+                short="-c", group="Formatting", help="Keep or reorder specific columns (repeatable or comma-separated)."
+            ),
         ] = None,
         sep: Annotated[
             str | None,
-            Arg(group="Formatting", help="Column delimiter (defaults to tab, or `,` for `.csv` outputs)."),
+            Arg(group="Formatting", help="Column delimiter (defaults to tab, or `,` for `.csv` files)."),
         ] = None,
-        no_header: Annotated[bool, Arg(group="Formatting", help="Omit the header line.")] = False,
-        precision: Annotated[int, Arg(group="Formatting", help="Decimal places for float columns (0-15).")] = 6,
-        na: Annotated[str, Arg(group="Formatting", help="Placeholder for missing or NaN values.")] = "NA",
+        no_header: Annotated[bool, Arg(group="Formatting", help="Omit the header row.")] = False,
+        precision: Annotated[
+            int, Arg(group="Formatting", help="Decimal places for floating-point values (0 to 15).")
+        ] = 6,
+        na: Annotated[str, Arg(group="Formatting", help="Text written for missing or NaN values.")] = "NA",
     ) -> dict[str, Any]:
-        r"""Detect the `.bacz` batch type and stream rows across all inputs under one header."""
+        r"""Convert one or more matching `.bacz` files into one TSV/CSV table."""
         eff_inputs = _CliShared.resolve_inputs(self, inputs, None)
         is_stdout = _CliShared.is_stdout(output)
         is_verbose = self.cli is not None and self.cli.verbose and not is_stdout
@@ -731,13 +746,13 @@ class Tsv(Command):
 
 @final
 class Info(Command):
-    r"""Display kaptor package metadata and version information."""
+    r"""Show installed kaptor version and package details."""
 
     name = "info"
 
     def __call__(self) -> dict[str, Any]:
-        r"""Display and return resolved distribution metadata."""
-        return PackageMeta.emit("kaptor", summary="Read-based surface-locus typing and mixture deconvolution.")
+        r"""Display installed kaptor version and package metadata."""
+        return PackageMeta.emit("kaptor", summary="Type bacterial K and O antigen loci directly from sequencing reads.")
 
 
 @final
@@ -750,33 +765,33 @@ class App:
 
     CLI: ClassVar[Cli] = Cli(
         prog="kaptor",
-        description="API-first Python library and CLI tool for read-based surface-locus typing and mixture deconvolution.",
+        description="Type bacterial K and O antigen loci directly from sequencing reads.",
         commands=[Db, Screen, Type, Assemble, Tsv, Info],
         enable_agent_flags=True,
         examples=(
             "```bash\n"
-            "# Install official databases into a single ~/.kaptor/databases.bacz archive\n"
-            "kaptor db add kpsc_k kpsc_o\n\n"
-            "# Full 3-stage UNIX pipe (one .bacz stream in, one .bacz stream out)\n"
-            "kaptor screen sample_R1.fastq.gz sample_R2.fastq.gz \\\n"
-            "  | tee screen.bacz \\\n"
-            "  | kaptor type | tee calls.bacz \\\n"
-            "  | kaptor assemble > assemblies.bacz\n\n"
-            "# Export one or more .bacz archives directly to tidy TSV or CSV\n"
-            "kaptor type SRR6307304.fastq.gz | kaptor tsv > calls.tsv\n"
+            "# Download all official reference databases once\n"
+            "kaptor db add\n\n"
+            "# Type paired-end short reads and export a TSV table\n"
+            "kaptor type reads_R1.fastq.gz reads_R2.fastq.gz -o calls.bacz --json\n"
+            "kaptor tsv calls.bacz -o calls.tsv\n\n"
+            "# Combine many sample .bacz files into one cohort table, or pipe directly\n"
             "kaptor tsv runs/*.bacz -o cohort.tsv.zst\n"
+            "kaptor type reads_R1.fastq.gz reads_R2.fastq.gz | kaptor tsv > calls.tsv\n\n"
+            "# Assemble the reads matching each detected locus\n"
+            "kaptor assemble calls.bacz -o assemblies.bacz\n"
             "```"
         ),
         sections={
             "notes": (
-                "Every analysis stage (`screen`, `type`, `assemble`) reads from positional `R1 [R2]` or `stdin` "
-                "and streams `.bacz` to `stdout` when piped, while refusing to write binary `.bacz` "
-                "to an interactive terminal if `-o` is omitted. `kaptor tsv` exports one or more `.bacz` "
-                "archives directly to TSV/CSV or `stdout`."
+                "Commands (`screen`, `type`, `assemble`) accept FASTQ files (`R1 [R2]`), saved `.bacz` files, "
+                "or piped input (`-`) and write compact `.bacz` results to `-o` (or stdout when piped, refusing to "
+                "print binary data directly to a terminal). `kaptor tsv` converts one or more `.bacz` files into "
+                "plain or compressed TSV/CSV tables."
             ),
             "tips": (
-                "Pass `--json` for structured output, `--dry-run` to validate arguments before running, "
-                "or `--schema` / `--help-md` / `--skill` for machine-readable CLI specifications."
+                "Pass `--json` to print a structured summary in the terminal, `--dry-run` to validate flags "
+                "before running, or `--help-md` for Markdown documentation."
             ),
         },
     )

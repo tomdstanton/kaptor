@@ -140,7 +140,7 @@ exclude = ["index.md", "cli.md", "reference/**"]
 
 [project.plugins.llmstxt]
 enabled = true
-markdown_description = "kaptor: API-first Python library and CLI tool for read-based surface-locus typing and mixture deconvolution."
+markdown_description = "kaptor: command-line tool and Python library for typing bacterial K and O antigen loci directly from sequencing reads."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]

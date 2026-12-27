@@ -1,4 +1,4 @@
-"""End-to-end tests for `KaptorPipeline`, 3-stage UNIX `.bacz` pipes, TTY guards, and `App.CLI`."""
+"""End-to-end tests for `KaptorPipeline`, composable UNIX `.bacz` pipes, TTY guards, and `App.CLI`."""
 
 import io
 import json
@@ -8,16 +8,17 @@ from typing import Any
 
 import pytest
 from baclib.io.auto import BioIO
+from baclib.io.fastq import FastqWriter
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import ReadChemistry, Reads
 
 from kaptor.assemble import LocusAssemblies
 from kaptor.cli import App
 from kaptor.db import DatabaseManager
-from kaptor.pipeline import KaptorPipeline, ReadIngestor
+from kaptor.pipeline import KaptorPipeline, ReadIngestor, StepEvent
 from kaptor.screen import ScreenHits
 from kaptor.typing import LocusCalls
-from tests.conftest import simulate_paired_reads, write_paired_fastq
+from tests.conftest import simulate_paired_reads
 
 
 class _FakeBinaryStdStream:
@@ -90,13 +91,13 @@ def test_cli_info_agent_flags_and_tty_guards(
     assert in_tty_exc.value.code != 0
 
 
-def test_cli_db_and_three_stage_bacz_pipe(
+def test_cli_db_and_composable_bacz_pipe(
     sim_panel: dict[str, Any],
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Run full `uv`-style `kaptor db` lifecycle + 3-stage `screen | type | assemble` UNIX `.bacz` pipe."""
+    """Run full `kaptor db` lifecycle plus composable `screen | type | assemble` UNIX `.bacz` piping."""
     store = tmp_path / "databases.bacz"
     paths = sim_panel["paths"]
 
@@ -119,20 +120,20 @@ def test_cli_db_and_three_stage_bacz_pipe(
     )
     r1, r2 = tmp_path / "iso_R1.fastq.gz", tmp_path / "iso_R2.fastq.gz"
     inter = tmp_path / "iso_interleaved.fastq.gz"
-    write_paired_fastq(reads, r1, r2, gzip_out=True)
-    write_paired_fastq(reads, inter, None, gzip_out=True)
+    FastqWriter.to_paired_files(reads, r1, r2)
+    BioIO.write(inter, reads, fmt="fastq")
 
-    # Positional `R1 R2` -> file .bacz across all 3 stages
+    # Positional `R1 R2` -> file .bacz across screen, type, and assemble
     scr_f, typ_f, asm_f = tmp_path / "s.bacz", tmp_path / "t.bacz", tmp_path / "a.bacz"
     r_scr = _run_cli_json(capsys, ["screen", str(r1), str(r2), "--store", str(store), "-o", str(scr_f)])
     assert r_scr["ok"] and r_scr["result"]["n_candidates"] >= 2
     r_typ = _run_cli_json(capsys, ["type", str(scr_f), "--store", str(store), "-o", str(typ_f)])
     assert r_typ["ok"] and r_typ["result"]["n_calls"] == 2
-    # Stage-3 assemble needs NO --store when fed Stage-2 LocusCalls .bacz!
+    # `assemble` needs NO --store when fed saved `LocusCalls` `.bacz`
     r_asm = _run_cli_json(capsys, ["assemble", str(typ_f), "-o", str(asm_f)])
     assert r_asm["ok"] and r_asm["result"]["n_loci"] == 2
 
-    # 3-stage UNIX pipe: raw gzipped interleaved FASTQ -> stdin -> screen -> type -> assemble -> stdout
+    # Composable UNIX pipe: raw gzipped interleaved FASTQ -> stdin -> screen -> type -> assemble -> stdout
     raw_inter = inter.read_bytes()
     b_scr = _run_piped(monkeypatch, ["screen", "--store", str(store)], stdin_bytes=raw_inter)
     b_typ = _run_piped(monkeypatch, ["type", "--store", str(store)], stdin_bytes=b_scr)
@@ -167,7 +168,9 @@ def test_pipeline_bacz_reads_and_sample_inference(sim_panel: dict[str, Any], tmp
     BioIO.write(reads_bacz, reads, fmt="bacz")
 
     pipe = KaptorPipeline(dbs=sim_panel["dbs"])
-    calls = pipe.run_type(reads_bacz)
+    events: list[StepEvent] = []
+    calls = pipe.run_type(reads_bacz, on_step=events.append)
+    assert [ev.step for ev in events] == ["screen", "type"]
     assert len(calls) == 1 and calls[0].sample == b"sampleX" and calls[0].locus == b"KL1"
     asm = pipe.run_assemble(reads_bacz)
     assert len(asm) == 1 and asm[0].locus == b"KL1"
@@ -177,6 +180,7 @@ def test_pipeline_bacz_reads_and_sample_inference(sim_panel: dict[str, Any], tmp
     untagged_long = Reads.from_seqs(Seqs.from_parts([b"lr1", b"lr2"], [long_seq, long_seq]))
     stamped = ReadIngestor.stamp_long_reads(untagged_long)
     assert bool(stamped.is_long_mask.all())
+    assert stamped[0].info.chemistry is ReadChemistry.ONT
     hybrid = Reads.concat([reads[:4], stamped])
     trimmed = ReadIngestor().trim_reads(hybrid)
     assert int(trimmed.is_long_mask.sum()) == 2

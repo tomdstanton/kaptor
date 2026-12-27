@@ -1,18 +1,14 @@
-r"""Stage-2 competitive multi-database locus deconvolution, physical QC, and bacterial coding consequences ([`LocusTyper`][kaptor.typing.LocusTyper]).
+r"""Read-based locus typing, mixed-strain proportion estimation, and gene QC ([`LocusCalls`][kaptor.typing.LocusCalls] and [`LocusTyper`][kaptor.typing.LocusTyper]).
 
-Maps sieved reads against shortlisted candidates with `ReadMapper`, estimates locus abundances via
-exposure-normalized [expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm)
-or [variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) with
-[Bayesian information criterion](https://en.wikipedia.org/wiki/Bayesian_information_criterion)
-mosaic pruning, evaluates posterior-weighted CDS coverage, operon junctions, structural breakpoints,
-and phased coding consequences under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
-Table 11, and recruits supporting template+mate `Reads` onto [`LocusCalls`][kaptor.typing.LocusCalls]
-for downstream [`LocusAssembler`][kaptor.assemble.LocusAssembler] reconstruction.
+Maps reads against shortlisted candidate loci, estimates locus depths and relative proportions in
+single or mixed samples, checks per-gene coverage, operon continuity, structural breaks, and
+translated protein integrity, and saves matching reads onto [`LocusCalls`][kaptor.typing.LocusCalls]
+for optional downstream [`LocusAssembler`][kaptor.assemble.LocusAssembler] assembly.
 """
 
 from dataclasses import field
 from enum import IntEnum, IntFlag, auto
-from typing import Any, ClassVar, Never, final
+from typing import Any, ClassVar, Literal, Never, final
 
 import numpy as np
 from baclib.interval import Intervals
@@ -21,7 +17,8 @@ from baclib.pipeline import Pipeline
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.align.pairwise import PairwiseAligner
 from baclib.seq.alphabet import GeneticCode
-from baclib.seq.reads import Reads
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.models import ReadChemistry, ReadInfo, Reads
 from baclib.seq.variants import Variants
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
@@ -328,27 +325,28 @@ class LocusCalls(RaggedBatch[LocusCall]):
 
 
 class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
-    r"""Unified multi-database read typing and mixture deconvolution `Pipeline`.
+    r"""Multi-database read locus typer and mixed-strain abundance estimator.
 
-    Resolves single isolates, mixed serotypes within a scheme, and mixed-taxon samples through one
-    generative mixture model with [Bayesian information criterion](https://en.wikipedia.org/wiki/Bayesian_information_criterion)
-    pruning, evaluating per-gene coverage, operon linkage, interior breakpoints, and phased
-    [Phred quality](https://en.wikipedia.org/wiki/Phred_quality_score)-aware coding consequences
-    while recruiting template+mate `Reads` onto [`LocusCalls`][kaptor.typing.LocusCalls].
+    Maps reads against shortlisted candidate loci, resolves shared flanking reads to estimate each
+    locus's depth and relative proportion, evaluates gene coverage, operon linkage, breakpoints,
+    and protein sequence integrity, and collects the matching reads onto
+    [`LocusCalls`][kaptor.typing.LocusCalls].
 
     Attributes:
-        screener: Stage-1 [`ReadScreener`][kaptor.screen.ReadScreener] shortlisting candidate loci.
-        mapper: Base-level paired and long-read `ReadMapper`.
-        protein_aligner: `PairwiseAligner` computing amino-acid identity against reference translations.
-        solver: Sparse deconvolution solver backend.
-        bic_prune: Whether to apply block-local $\Delta\text{BIC}$ backward pruning of mosaic ghosts.
-        min_weight: Block-local minimum abundance floor for pruning unsupported loci.
-        min_depth: Minimum weighted depth used to count covered CDS positions.
-        min_gene_breadth: Minimum CDS breadth in [0, 1] required to mark a gene present.
-        min_completeness: Minimum expected-gene completeness required for a `Typeable` call.
-        truncation_threshold: Minimum retained protein length fraction before flagging `TRUNCATED` (`!`).
-        allow_below_threshold: Whether calls with `NOVEL` (`*`) expected genes remain `Typeable`.
-        recruit_min_weight: Minimum posterior alignment weight for recruiting templates onto `LocusCalls`.
+        screener: [`ReadScreener`][kaptor.screen.ReadScreener] that shortlists candidate loci.
+        mapper: Paired and long-read `ReadMapper` used to align reads to candidates.
+        protein_aligner: `PairwiseAligner` comparing translated genes to reference proteins.
+        solver: Proportion estimation backend (`"em"` or `"vb"`).
+        bic_prune: Whether to prune spurious mosaic candidates via model selection.
+        min_weight: Minimum local abundance weight kept during mixture pruning.
+        min_depth: Minimum depth required to count a coding position as covered.
+        min_gene_breadth: Minimum fraction of a gene covered to mark it present.
+        min_completeness: Minimum fraction of expected genes required for a `Typeable` call.
+        truncation_threshold: Minimum retained protein length fraction before flagging `!`.
+        allow_below_threshold: Whether calls with novel (`*`) expected genes remain `Typeable`.
+        recruit_min_weight: Minimum read assignment weight to keep a read for locus assembly.
+        error_model: Platform `ErrorModel`, `"empirical"` (fits `ErrorModel.from_alignments` on
+            single-platform runs and uses per-read `"auto"` on hybrid runs), `"auto"`, or `None`.
 
     References:
         - Wyres, K. L., et al. (2016). Identification of Klebsiella capsule synthesis loci from
@@ -357,7 +355,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
           typing for the Klebsiella pneumoniae species complex. *Microbial Genomics*, 8(3), 000800.
 
     Examples:
-        Type pre-loaded reads or Stage-1 `ScreenHits` against resolved databases:
+        Type reads directly from saved [`ScreenHits`][kaptor.screen.ScreenHits] against installed databases:
 
         ```python
         from baclib.io.auto import BioIO
@@ -399,6 +397,21 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
     truncation_threshold: float = 0.95
     allow_below_threshold: bool = False
     recruit_min_weight: float = 0.05
+    error_model: ErrorModel | Literal["auto", "empirical"] | None = "empirical"
+
+    @staticmethod
+    def _ensure_chemistry(reads: Reads) -> Reads:
+        if len(reads) == 0:
+            return reads
+        unk_mask = ReadInfo.CHEMISTRY.extract_array(reads.infos) == np.uint32(0)
+        if not bool(np.any(unk_mask)):
+            return reads
+        chem_bits = np.where(
+            reads.is_long_mask,
+            np.uint32(ReadInfo.CHEMISTRY.pack(int(ReadChemistry.ONT))),
+            np.uint32(ReadInfo.CHEMISTRY.pack(int(ReadChemistry.ILLUMINA))),
+        )
+        return reads.replace(infos=np.where(unk_mask, reads.infos | chem_bits, reads.infos))
 
     @staticmethod
     def _pack_bytes(items: list[bytes]) -> Types.BytesArray:
@@ -471,8 +484,20 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         retained = np.where(gene_breadths >= self.min_gene_breadth, 1.0, gene_breadths).astype(np.float32)
         lof_fracs = np.zeros(n_genes, dtype=np.float32)
 
+        reads = self._ensure_chemistry(reads)
         sample_q = reads.quals[: min(len(reads.quals), 8192)]
         eff_min_qual = 0.0 if (len(sample_q) > 0 and int(np.max(sample_q)) < 10) else 10.0
+        eff_em: ErrorModel | Literal["auto"] | None
+        if self.error_model == "empirical":
+            long_mask = reads.is_long_mask
+            is_hybrid = bool(long_mask.any()) and not bool(long_mask.all())
+            eff_em = (
+                "auto"
+                if is_hybrid
+                else ErrorModel.from_alignments(reads, cand_loci.seqs, reweighted, min_mapq=0, mask_variants=True)
+            )
+        else:
+            eff_em = self.error_model
         variants = Variants.from_alignments(
             reads,
             cand_loci.seqs,
@@ -481,6 +506,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
             phasing="micro",
             min_af=0.1,
             min_qual=eff_min_qual,
+            error_model=eff_em,
         )
         if len(variants) == 0:
             return pidents, retained, lof_fracs
@@ -555,7 +581,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         *,
         sample: bytes | str | None = None,
     ) -> LocusCalls:
-        r"""Run Stage-2/3 typing directly from Stage-1 [`ScreenHits`][kaptor.screen.ScreenHits] without re-screening."""
+        r"""Type loci directly from [`ScreenHits`][kaptor.screen.ScreenHits] without re-screening."""
         if len(screen) == 0 or len(screen.reads) == 0 or len(dbs.active_loci) == 0:
             return LocusCalls.empty()
         eff_sample = (
@@ -602,7 +628,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         if len(cand_global) == 0 or len(reads) == 0 or len(act_loci) == 0:
             return LocusCalls.empty()
 
-        # Stage 2: Targeted MapIndex + ReadMapper with zero tie truncation + competitive EM/VB
+        # Map reads against shortlisted candidates and solve locus proportions
         cand_loci = act_loci[cand_global]
         n_cand = len(cand_loci)
         index = MapIndexer(seeder=dbs.seeder, colorer=None)(cand_loci.seqs)
@@ -625,7 +651,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         if len(active_mappings) == 0:
             return LocusCalls.empty()
 
-        # Stage 3: Posterior-weighted per-CDS coverage, junctions, breakpoints, and protein integrity
+        # Evaluate per-gene coverage, operon linkage, breakpoints, and protein integrity
         gene_locus_local = cand_loci.segment_ids
         gene_cov = active_mappings.interval_coverage(
             cand_loci.seqs,

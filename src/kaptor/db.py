@@ -1,9 +1,8 @@
-r"""Single-archive multi-scheme reference databases ([`Databases`][kaptor.db.Databases]) and store management ([`DatabaseManager`][kaptor.db.DatabaseManager]).
+r"""Reference locus databases ([`Databases`][kaptor.db.Databases]), compiler ([`DatabaseCompiler`][kaptor.db.DatabaseCompiler]), and store manager ([`DatabaseManager`][kaptor.db.DatabaseManager]).
 
 Compiles [Kaptive](https://github.com/klebgenomics/Kaptive) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/)
-and [TOML](https://toml.io/) reference repositories into [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA)
-`RaggedBatch` containers stored in a single [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
-`.bacz` archive.
+and [TOML](https://toml.io/) reference repositories into a single indexed `.bacz` database file
+(`~/.kaptor/databases.bacz`).
 """
 
 import json
@@ -23,7 +22,7 @@ from baclib.io.genbank import GenBankReader
 from baclib.io.store import BatchStore
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import GeneticCode
-from baclib.seq.genome import AnnotatedSeqs
+from baclib.seq.annotated import AnnotatedSeqs
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import ColoredSeeds, MinimizerSeeder, Seed, SeedColorer, Seeds
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
@@ -465,8 +464,8 @@ class DatabaseCompiler(Tool[AnnotatedSeqs, Databases]):
     r"""Compile annotated locus records into a single-database [`Databases`][kaptor.db.Databases] batch.
 
     Extracts primary [Kaptive](https://github.com/klebgenomics/Kaptive) locus records from
-    [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs], skips `Extra genes:` cassettes, translates
-    CDS features under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+    `AnnotatedSeqs`, skips `Extra genes:` cassettes, translates CDS features under
+    [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
     Table 11, and pre-computes canonical `NtHash2.DNA` minimizer seeds.
 
     Attributes:

@@ -9,7 +9,7 @@ import pytest
 from baclib.client.base import Client
 from baclib.io.genbank import GenBankReader
 from baclib.pipeline import Tool
-from baclib.seq.genome import AnnotatedSeqs
+from baclib.seq.annotated import AnnotatedSeqs
 
 from kaptor.db import DatabaseCompiler, DatabaseError, DatabaseManager, Databases, StaleDatabaseError
 from tests.conftest import format_gbk_record, write_gbk_toml

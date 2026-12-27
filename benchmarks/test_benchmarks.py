@@ -15,7 +15,7 @@ pytest_plugins = ("tests.conftest",)
 
 @pytest.mark.benchmark
 def test_benchmark_screen(benchmark: Any, sim_panel: dict[str, Any]) -> None:
-    """Benchmark Stage-1 uncapped `ReadScreener` on a 3-scheme panel."""
+    """Benchmark `ReadScreener` candidate screening on a 3-scheme panel."""
     dbs: Databases = sim_panel["dbs"]
     reads = simulate_paired_reads(
         [
@@ -32,7 +32,7 @@ def test_benchmark_screen(benchmark: Any, sim_panel: dict[str, Any]) -> None:
 
 @pytest.mark.benchmark
 def test_benchmark_type_mixture(benchmark: Any, sim_panel: dict[str, Any]) -> None:
-    """Benchmark Stage-2 `LocusTyper` deconvolution on a 75/25 serotype mixture."""
+    """Benchmark `LocusTyper` deconvolution on a 75/25 serotype mixture."""
     dbs: Databases = sim_panel["dbs"]
     reads = simulate_paired_reads(
         [
@@ -48,7 +48,7 @@ def test_benchmark_type_mixture(benchmark: Any, sim_panel: dict[str, Any]) -> No
 
 @pytest.mark.benchmark
 def test_benchmark_assemble(benchmark: Any, sim_panel: dict[str, Any]) -> None:
-    """Benchmark Stage-3 `LocusAssembler` cDBG graph reconstruction from typed calls."""
+    """Benchmark `LocusAssembler` graph reconstruction from typed locus calls."""
     dbs: Databases = sim_panel["dbs"]
     reads = simulate_paired_reads([(sim_panel["seqs"]["sim_a_k:KL1"], 30.0)], seed=557)
     calls = LocusTyper()(reads, dbs)

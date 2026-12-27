@@ -1,4 +1,4 @@
-"""Tests for Stage-3 targeted bidirected cDBG locus assembly (`LocusAssemblies` and `LocusAssembler`)."""
+"""Tests for targeted locus assembly (`LocusAssemblies` and `LocusAssembler`)."""
 
 from pathlib import Path
 from typing import Any
@@ -6,7 +6,8 @@ from typing import Any
 from baclib.io.auto import BioIO
 from baclib.seq.assembly import Assembler
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.assemble import LocusAssembler, LocusAssemblies
 from kaptor.db import Databases
@@ -74,12 +75,11 @@ def test_locus_assembler_recovers_is_insertion_locus(sim_panel: dict[str, Any]) 
 
 
 def test_locus_assembler_long_read_mdbg_dispatch(sim_panel: dict[str, Any]) -> None:
-    """Long-read recruited calls (`ReadInfo.IS_LONG`) dispatch automatically to `SeederAssembler` (mDBG)."""
+    """Noisy ONT long-read recruited calls (`ReadInfo.IS_LONG`) dispatch automatically to `SeederAssembler` (mDBG)."""
     dbs: Databases = sim_panel["dbs"]
     kl1 = sim_panel["seqs"]["sim_a_k:KL1"]
-    long_reads = Reads.from_seqs(
-        Seqs.from_parts([f"lr{i}".encode() for i in range(6)], [kl1] * 6),
-        is_long=True,
+    long_reads = ReadSimulator(error_model=ErrorModel.ONT, coverage=25.0, read_length=2400, length_std=150.0, seed=701)(
+        Seqs.from_parts([b"KL1"], [kl1])
     )
     calls = LocusTyper()(long_reads, dbs, sample="ont_iso")
     asm = LocusAssembler()(calls)

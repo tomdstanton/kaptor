@@ -1,10 +1,8 @@
-r"""Stage-1 uncapped seed equivalence-class screening ([`ScreenHits`][kaptor.screen.ScreenHits] and [`ReadScreener`][kaptor.screen.ReadScreener]).
+r"""Fast candidate-locus screening from sequencing reads ([`ScreenHits`][kaptor.screen.ScreenHits] and [`ReadScreener`][kaptor.screen.ReadScreener]).
 
-Matches read minimizer seeds against `Databases.colored_seeds` via `Pseudoaligner`, merges chunked
-`EquivalenceClasses` in [Rust](https://www.rust-lang.org/), runs exposure-normalized sparse
-deconvolution to shortlist active candidate loci across all co-indexed schemes without secondary-hit
-truncation, and bundles the compact sieved `Reads` inside `.bacz`-streamable `ScreenHits` for
-downstream Stage-2 typing.
+Matches read seeds against every active reference locus in [`Databases`][kaptor.db.Databases],
+shortlists likely candidate loci across all active databases, and bundles the retained reads inside
+`.bacz`-streamable [`ScreenHits`][kaptor.screen.ScreenHits] for downstream typing.
 """
 
 from collections.abc import Iterable
@@ -17,7 +15,8 @@ from baclib.hashing import UInt64Index
 from baclib.math.decomposition import DirichletModel
 from baclib.pipeline import Pipeline
 from baclib.seq.kmers.seeds import Pseudoaligner, Seeds
-from baclib.seq.reads import Reads
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.models import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -77,12 +76,11 @@ class ScreenHit(View["ScreenHits"]):
 
 
 class ScreenHits(Batch[ScreenHit]):
-    r"""`.bacz`-streamable Stage-1 screening batch pairing shortlisted candidate loci with Bloom-sieved `Reads`.
+    r"""`.bacz`-streamable batch of shortlisted candidate loci paired with their pre-filtered `Reads`.
 
-    Each row corresponds to one shortlisted candidate locus ordered by ascending `locus_indices`.
-    Shared batch metadata (`reads`, `query_meta`) embeds the compact Bloom-sieved and trimmed
-    `Reads` batch so `kaptor screen | kaptor type` executes strictly one `.bacz` stream in, one
-    `.bacz` stream out without re-reading raw FASTQ files.
+    Each row is one candidate locus ordered by ascending `locus_indices`. Embedding the pre-filtered
+    `reads` lets `kaptor screen | kaptor type` pass candidates and reads together without re-reading
+    the original FASTQ files.
     """
 
     _shared_fields: ClassVar[tuple[str, ...]] = ("reads", "query_meta")
@@ -109,41 +107,36 @@ class ScreenHits(Batch[ScreenHit]):
 
     @property
     def n_queries(self) -> int:
-        r"""Total number of templates/reads evaluated during Stage-1 pseudoalignment."""
+        r"""Total number of read templates evaluated during candidate screening."""
         return int(self.query_meta[0]) if len(self.query_meta) >= 1 else 0
 
     @property
     def n_mapped(self) -> int:
-        r"""Number of templates/reads producing at least one compatible seed equivalence class."""
+        r"""Number of read templates matching at least one reference locus."""
         return int(self.query_meta[1]) if len(self.query_meta) >= 2 else 0
 
     @property
     def candidate_indices(self) -> Types.Int32Array:
-        r"""Sorted 0-based global indices into `dbs.active_loci` shortlisted for Stage 2."""
+        r"""Sorted 0-based global indices into `dbs.active_loci` shortlisted for locus typing."""
         return self.locus_indices
 
 
 class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
-    r"""Uncapped seed pseudoalignment and candidate-locus shortlisting `Pipeline`.
+    r"""Fast seed-based candidate-locus screener across all active databases.
 
-    Resolves each seed hash to its full interned `ColorSet` across every reference locus in
-    [`Databases`][kaptor.db.Databases] with no secondary-hit cap so conserved flanking alleles
-    (`galF`, `ugd`, `rmlABCD`) never starve higher-indexed loci. After shortlisting candidates via
-    [expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm)
-    or [variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods), off-target
-    long reads lacking candidate minimizer matches are pruned via a parallel Rust `UInt64Index`
-    while Bloom-sieved short reads remain intact for downstream alignment and mate rescue.
+    Matches read seeds against every reference locus in [`Databases`][kaptor.db.Databases],
+    shortlists active candidates across single-isolate or mixed samples, and prunes off-target
+    long reads that lack candidate seed matches before locus typing.
 
     Attributes:
         pseudoaligner: Configured `Pseudoaligner` matching read seeds against `Databases.colored_seeds`.
-        solver: Sparse deconvolution solver backend.
-        min_rate: Minimum Stage-1 exposure-normalized seed rate required for direct promotion.
-        min_proportion: Minimum Stage-1 depth-invariant relative abundance required for direct promotion.
-        min_assigned_reads: Minimum assigned or raw compatible read templates required for shortlisting.
-        top_per_db: Maximum top raw-support sister loci retained per active database for Stage-2
-            base-level discrimination.
-        long_min_seed_hits: Minimum exact candidate-locus minimizer hits required to retain a long
-            read (`ReadInfo.IS_LONG`) into Stage-2 mapping.
+        solver: Proportion estimation backend (`"em"` or `"vb"`).
+        min_rate: Minimum normalized seed rate required to promote a candidate locus.
+        min_proportion: Minimum relative candidate proportion required for promotion.
+        min_assigned_reads: Minimum compatible read templates required to retain a candidate.
+        top_per_db: Maximum top sister loci retained per active database for detailed read mapping.
+        long_min_seed_hits: Optional override for the minimum candidate seed hits required to retain
+            a long read (`None` derives the threshold from `ErrorModel.ONT.min_seed_hits`).
 
     References:
         - Bray, N. L., Pimentel, H., Melsted, P., & Pachter, L. (2016). Near-optimal probabilistic
@@ -157,7 +150,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
 
         ```python
         from baclib.io.auto import BioIO
-        from baclib.seq.reads import Reads
+        from baclib.seq.reads.models import Reads
         from kaptor.db import DatabaseManager
         from kaptor.screen import ReadScreener
 
@@ -170,6 +163,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
 
     streamable: ClassVar[bool] = False
     _LONG_SEED_LENGTH_FLOOR: ClassVar[int] = 1_600
+    _LONG_SEED_DIVERGENCE: ClassVar[float] = 0.09
 
     pseudoaligner: Pseudoaligner = Pseudoaligner(min_fraction=0.5, min_hits=2, pair_mode="intersect")
     solver: DirichletModel.Solver = "em"
@@ -177,7 +171,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
     min_proportion: float = 1e-3
     min_assigned_reads: float = 2.0
     top_per_db: int = 8
-    long_min_seed_hits: int = 4
+    long_min_seed_hits: int | None = None
 
     @staticmethod
     def _pack_bytes(items: list[bytes]) -> Types.BytesArray:
@@ -186,14 +180,21 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         arr = np.array(items, dtype="S")
         return arr.astype("|S1") if arr.dtype.itemsize == 0 else arr
 
-    def _effective_pseudoaligner(self, reads: Reads) -> Pseudoaligner:
+    def _resolved_long_min_seed_hits(self, dbs: Databases) -> int:
+        if self.long_min_seed_hits is not None:
+            return int(self.long_min_seed_hits)
+        ont_div = ErrorModel.ONT.replace(sub_rate=ErrorModel.ONT.sub_rate + self._LONG_SEED_DIVERGENCE)
+        return ont_div.min_seed_hits(self._LONG_SEED_LENGTH_FLOOR, dbs.seeder, recall=0.99)
+
+    def _effective_pseudoaligner(self, reads: Reads, dbs: Databases) -> Pseudoaligner:
         if (
             len(reads) > 0
             and bool(reads.is_long_mask.all())
             and int(np.max(reads.lengths)) >= self._LONG_SEED_LENGTH_FLOOR
-            and self.pseudoaligner.min_hits < self.long_min_seed_hits
         ):
-            return self.pseudoaligner.replace(min_hits=self.long_min_seed_hits)
+            target_hits = self._resolved_long_min_seed_hits(dbs)
+            if self.pseudoaligner.min_hits < target_hits:
+                return self.pseudoaligner.replace(min_hits=target_hits)
         return self.pseudoaligner
 
     def _prune_long_reads_to_candidates(
@@ -220,7 +221,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         offs_rel = eff_seeds.offsets - np.int32(s_q)
         per_read_hits = prefix[offs_rel + eff_seeds.lengths] - prefix[offs_rel]
         req_hits = np.minimum(
-            np.int32(self.long_min_seed_hits),
+            np.int32(self._resolved_long_min_seed_hits(dbs)),
             np.maximum(np.int32(2), reads.lengths // np.int32(400)),
         )
         keep_mask = (~long_mask) | (per_read_hits >= req_hits)
@@ -304,7 +305,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         if len(reads) == 0 or len(dbs.active_loci) == 0:
             return ScreenHits(reads=reads)
         q_seeds = dbs.seeder(reads)
-        ec = self._effective_pseudoaligner(reads)(q_seeds, dbs.colored_seeds)
+        ec = self._effective_pseudoaligner(reads, dbs)(q_seeds, dbs.colored_seeds)
         return self._select_candidates(ec, dbs, sample=sample_b, reads=reads, q_seeds=q_seeds)
 
     def screen_batches(
@@ -328,7 +329,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
             if len(chunk) == 0:
                 continue
             q_s = seeder(chunk)
-            ecs.append(self._effective_pseudoaligner(chunk)(q_s, colored))
+            ecs.append(self._effective_pseudoaligner(chunk, dbs)(q_s, colored))
             if keep_reads:
                 kept_chunks.append(chunk)
                 seed_chunks.append(q_s)

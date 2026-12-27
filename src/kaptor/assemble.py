@@ -1,11 +1,10 @@
-r"""Stage-3 targeted compacted [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph) locus assembly ([`LocusAssemblies`][kaptor.assemble.LocusAssemblies] and [`LocusAssembler`][kaptor.assemble.LocusAssembler]).
+r"""Targeted assembly of matched locus reads ([`LocusAssemblies`][kaptor.assemble.LocusAssemblies] and [`LocusAssembler`][kaptor.assemble.LocusAssembler]).
 
-Consumes Stage-2 [`LocusCalls`][kaptor.typing.LocusCalls] carrying posterior-recruited
-template+mate `Reads` per called locus, dispatches short-read base-space cDBG construction via
-`Assembler` or homopolymer-compressed long-read seed-space mDBG construction via
-`SeederAssembler`, populates `SafeWalker` omnitig walks via `Assemblies.with_walks`, and emits a
-`.bacz`-streamable, `KeyedBase`-indexed, and [GFA](https://gfa-spec.github.io/GFA-spec/)-compatible
-`LocusAssemblies` graph batch with optional linear contig spelling and polishing.
+Consumes [`LocusCalls`][kaptor.typing.LocusCalls] carrying the reads matched to each detected locus,
+assembles each locus with either short-read (`Assembler`) or long-read (`SeederAssembler`) graph
+assembly, and emits [GFA](https://gfa-spec.github.io/GFA-spec/)-compatible
+[`LocusAssemblies`][kaptor.assemble.LocusAssemblies] with linear contig spelling via
+`spelled_contigs()`.
 """
 
 from collections.abc import Iterator, Sequence
@@ -20,7 +19,7 @@ from baclib.seq.assembly import Assembler, Assemblies, Assembly, SeederAssembler
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import SyncmerSeeder
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 from baclib.seq.variants import Polisher
 from baclib.struct import Column
 from baclib.types import Types
@@ -101,17 +100,17 @@ class LocusAssemblies(Assemblies):
 
 
 class LocusAssembler(Pipeline[LocusCalls, LocusAssemblies]):
-    r"""Targeted bidirected [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph) locus assembly stage.
+    r"""Targeted locus assembler operating on the reads matched to each called locus.
 
-    Builds per-locus short-read base-space cDBG graphs (`Assembler`) or homopolymer-compressed
-    long-read seed-space mDBG graphs (`SeederAssembler`) with depth-adaptive solid thresholds,
-    tip clipping, minor-depth bubble popping, and safe omnitig walks.
+    Builds per-locus assembly graphs using short-read (`Assembler`) or long-read
+    (`SeederAssembler`) assembly depending on the read type (or explicit `mode`), cleaning dead-end
+    tips and minor bubbles before extracting continuous walks.
 
     Attributes:
-        assembler: Configured `Assembler` for short-read base-space cDBG assembly.
-        mdbg: Configured `SeederAssembler` for homopolymer-compressed long-read seed-space mDBG assembly.
-        mode: Assembly dispatch regime selecting between `assembler` and `mdbg`.
-        walker: `GraphWalker` passed to `Assemblies.with_walks`.
+        assembler: Short-read `Assembler` configuration.
+        mdbg: Long-read `SeederAssembler` configuration.
+        mode: Assembly mode (`"auto"`, `"short"`, or `"long"`).
+        walker: `GraphWalker` used to extract continuous paths from each locus graph.
 
     References:
         - Ekim, B., Berger, B., & Chikhi, R. (2021). Minimizer-space de Bruijn graphs:
@@ -121,7 +120,7 @@ class LocusAssembler(Pipeline[LocusCalls, LocusAssemblies]):
           metaMDBG. *Nature Biotechnology*, 42, 1378-1383.
 
     Examples:
-        Assemble recruited reads from saved Stage-2 `LocusCalls` and spell linear contigs:
+        Assemble matched locus reads from saved `LocusCalls` and extract linear contigs:
 
         ```python
         from baclib.io.auto import BioIO

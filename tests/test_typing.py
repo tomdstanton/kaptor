@@ -1,8 +1,11 @@
-"""Tests for Stage-2 unified competitive locus typing, mixture deconvolution, QC, and read recruitment."""
+"""Tests for read-based locus typing, mixture deconvolution, gene QC, and read collection."""
 
 from typing import Any
 
 import pytest
+from baclib.seq.models import Seqs
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.db import Databases
 from kaptor.screen import ReadScreener
@@ -52,7 +55,7 @@ def test_pure_single_isolate_and_type_screened_parity(sim_panel: dict[str, Any])
     sliced = calls[1:2]
     assert len(sliced[0].recruited_reads) == len(calls[1].recruited_reads)
 
-    # Stage-1 -> Stage-2 parity via type_screened (including narrowed DB subset)
+    # Screening -> typing parity via type_screened (including narrowed DB subset)
     scr = ReadScreener()(reads, dbs, sample="iso_01")
     from_scr = typer.type_screened(scr, dbs)
     assert from_scr.loci.tolist() == calls.loci.tolist()
@@ -166,3 +169,22 @@ def test_flanking_noise_rejected_vs_partial_untypeable_retained(sim_panel: dict[
     calls = LocusTyper(min_completeness=0.75)(partial_reads, dbs)
     c = _calls_by_key(calls)[(b"sim_a_k", b"KL1")]
     assert not c.typeable and (c.problem & TypingProblem.MISSING_GENES)
+
+
+def test_ont_homopolymer_stutter_vs_true_frameshift(sim_panel: dict[str, Any]) -> None:
+    """Empirical `ErrorModel` tolerates ONT homopolymer noise on intact loci while still flagging true frameshifts."""
+    dbs: Databases = sim_panel["dbs"]
+    g = sim_panel["genes"]
+    kl1 = sim_panel["seqs"]["sim_a_k:KL1"]
+    ont_sim = ReadSimulator(error_model=ErrorModel.ONT, coverage=35.0, read_length=2400, length_std=150.0, seed=310)
+
+    intact_reads = ont_sim(Seqs.from_parts([b"KL1"], [kl1]))
+    c_ok = _calls_by_key(LocusTyper()(intact_reads, dbs, sample="ont_ok"))[(b"sim_a_k", b"KL1")]
+    assert c_ok.typeable and not (c_ok.problem & TypingProblem.TRUNCATED_GENES)
+
+    fs_wzy = inject_frameshift(g["wzy_1"], 180)
+    fs_seq, _ = assemble_locus([("galF", g["galF_a"]), ("wzy", fs_wzy), ("wzx", g["wzx_1"]), ("ugd", g["ugd_a"])], 10)
+    fs_reads = ont_sim(Seqs.from_parts([b"KL1_fs"], [fs_seq]))
+    c_fs = _calls_by_key(LocusTyper()(fs_reads, dbs, sample="ont_fs"))[(b"sim_a_k", b"KL1")]
+    assert c_fs.problem & TypingProblem.TRUNCATED_GENES
+    assert c_fs.gene_calls[1].state == GeneState.TRUNCATED

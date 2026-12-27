@@ -12,8 +12,8 @@ resolution-markers = [
 
 [[package]]
 name = "baclib"
-version = "0.0.2.dev9+gca8d47d7e"
-source = { git = "https://github.com/tomdstanton/baclib.git?branch=main#ca8d47d7ee2e7ba3c70a2f74ef4faaf0c55182ea" }
+version = "0.0.2.dev11+g90babf78d"
+source = { git = "https://github.com/tomdstanton/baclib.git?branch=main#90babf78d90c13a6ade1d38d8e968ee823c217dc" }
 dependencies = [
     { name = "numpy" },
 ]

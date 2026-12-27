@@ -1,23 +1,22 @@
-r"""Tab-separated (TSV / CSV) writers and multi-archive exporter for kaptor `.bacz` containers.
+r"""Tab-separated (TSV / CSV) writers and multi-file exporter for kaptor `.bacz` results.
 
-Each kaptor result container has a matching [`TsvWriter`][baclib.io.tsv.TsvWriter] subclass backed
-by baclib's parallel [Rust](https://www.rust-lang.org/) columnar formatter:
+Each kaptor result container has a matching `TsvWriter` subclass:
 
-- [`LocusCallsTsvWriter`][kaptor.tsv.LocusCallsTsvWriter]: Stage-2
-  [`LocusCalls`][kaptor.typing.LocusCalls] tidy per-call table (`calls`) with normalized `[0, 1]`
-  ratios, closed gene-state counts, and pipe-joined `TypingProblem` flags.
-- [`ScreenHitsTsvWriter`][kaptor.tsv.ScreenHitsTsvWriter]: Stage-1
-  [`ScreenHits`][kaptor.screen.ScreenHits] candidate-locus table (`hits`).
-- [`LocusAssembliesTsvWriter`][kaptor.tsv.LocusAssembliesTsvWriter]: Stage-3
-  [`LocusAssemblies`][kaptor.assemble.LocusAssemblies] (`loci`, `unitigs`, or `links` table).
-- [`DatabasesTsvWriter`][kaptor.tsv.DatabasesTsvWriter]: reference
-  [`Databases`][kaptor.db.Databases] archive (`databases` or `loci` table).
-- [`KaptorTsv`][kaptor.tsv.KaptorTsv]: auto-detects archive batch types, streams one or more
-  homogeneous `.bacz` archives (or stdin `-`) under a single header, and writes plain, compressed,
-  or stdout (`-`) TSV/CSV output.
+- [`LocusCallsTsvWriter`][kaptor.tsv.LocusCallsTsvWriter]: tidy per-locus call table (`calls`) for
+  [`LocusCalls`][kaptor.typing.LocusCalls], with `[0, 1]` ratios, closed gene-state counts, and
+  pipe-joined `TypingProblem` flags.
+- [`ScreenHitsTsvWriter`][kaptor.tsv.ScreenHitsTsvWriter]: candidate-locus screening table (`hits`)
+  for [`ScreenHits`][kaptor.screen.ScreenHits].
+- [`LocusAssembliesTsvWriter`][kaptor.tsv.LocusAssembliesTsvWriter]: locus assembly tables (`loci`,
+  `unitigs`, or `links`) for [`LocusAssemblies`][kaptor.assemble.LocusAssemblies].
+- [`DatabasesTsvWriter`][kaptor.tsv.DatabasesTsvWriter]: reference database tables (`databases` or
+  `loci`) for [`Databases`][kaptor.db.Databases].
+- [`KaptorTsv`][kaptor.tsv.KaptorTsv]: auto-detects `.bacz` types, combines one or more matching
+  `.bacz` files (or piped `stdin`) under one header, and writes plain, compressed, or `stdout`
+  TSV/CSV output.
 
 Examples:
-    Serialize Stage-2 calls directly to TSV bytes with a selected column subset:
+    Serialize locus calls directly to TSV bytes with a selected column subset:
 
     ```python
     from kaptor.tsv import LocusCallsTsvWriter
@@ -96,7 +95,7 @@ class _MultiTableTsvWriter[T: View[Any], B: Batch[Any]](TsvWriter[T, B]):
 
 
 class LocusCallsTsvWriter(TsvWriter[LocusCall, LocusCalls]):
-    r"""TSV writer for Stage-2 [`LocusCalls`][kaptor.typing.LocusCalls] tidy per-locus call rows.
+    r"""TSV writer for [`LocusCalls`][kaptor.typing.LocusCalls] tidy per-locus call rows.
 
     Emits strictly scalar locus-level metrics with all bounded ratios (`scheme_proportion`,
     `sample_proportion`, `completeness`, `coverage`, `identity`) normalized to [0.0, 1.0],
@@ -205,7 +204,7 @@ class LocusCallsTsvWriter(TsvWriter[LocusCall, LocusCalls]):
 
 
 class ScreenHitsTsvWriter(TsvWriter[ScreenHit, ScreenHits]):
-    r"""TSV writer for Stage-1 [`ScreenHits`][kaptor.screen.ScreenHits] shortlisted candidate rows.
+    r"""TSV writer for [`ScreenHits`][kaptor.screen.ScreenHits] shortlisted candidate-locus rows.
 
     Attributes:
         COLUMNS: Default ordered schema for the `hits` table.
@@ -252,7 +251,7 @@ class ScreenHitsTsvWriter(TsvWriter[ScreenHit, ScreenHits]):
 
 
 class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssemblies]):
-    r"""TSV writer for Stage-3 [`LocusAssemblies`][kaptor.assemble.LocusAssemblies] (`loci`, `unitigs`, and `links` tables)."""
+    r"""TSV writer for [`LocusAssemblies`][kaptor.assemble.LocusAssemblies] (`loci`, `unitigs`, and `links` tables)."""
 
     DEFAULT_TABLE: ClassVar[str] = "loci"
     TABLES: ClassVar[dict[str, tuple[str, ...]]] = {

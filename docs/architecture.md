@@ -7,22 +7,25 @@ icon: lucide/layers
 
 # How kaptor Works Under the Hood
 
-kaptor models every stage of surface-locus typing as immutable [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) [NumPy](https://numpy.org/) containers built on [baclib](https://github.com/tomdstanton/baclib). Heavy sequence loops—decompression, [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving, minimizer extraction, seed coloring, read mapping, mixture deconvolution, variant calling, and [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph) compaction—run across CPU cores inside baclib's compiled [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) and [Rayon](https://github.com/rayon-rs/rayon) kernels.
+kaptor models every step of surface-locus typing as immutable [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) [NumPy](https://numpy.org/) containers built on [baclib](https://github.com/tomdstanton/baclib). Heavy sequence loops—decompression, [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving, minimizer extraction, seed coloring, read mapping, mixture deconvolution, variant calling, and [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph) compaction—run across CPU cores inside baclib's compiled [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) and [Rayon](https://github.com/rayon-rs/rayon) kernels.
 
 ```mermaid
 flowchart LR
     DB["~/.kaptor/databases.bacz\n(Databases, 1 Row Group / scheme)"]
     IN["FASTQ / FASTA / GFA / .bacz / stdin\n(SE, PE, interleaved, --long)"]
-    S1["Stage 1: ReadIngestor + ReadScreener\n(Bloom sieve + uncapped Pseudoaligner)"]
+    S0["Read Sieving\n(ReadIngestor: sparse Bloom sieve + ReadTrimmer)"]
+    S1["Candidate Screening\n(ReadScreener: uncapped Pseudoaligner)"]
     H1["ScreenHits .bacz\n(candidates + sieved Reads)"]
-    S2["Stage 2: LocusTyper\n(ReadMapper + EM/VB + BIC + csq QC)"]
+    S2["Locus Typing & Deconvolution\n(LocusTyper: ReadMapper + EM/VB + BIC + QC)"]
     H2["LocusCalls .bacz\n(GeneCalls + recruited Reads)"]
-    S3["Stage 3: LocusAssembler\n(Short cDBG / Long HPC mDBG)"]
+    S3["Targeted Locus Assembly\n(LocusAssembler: Short cDBG / Long HPC mDBG)"]
     H3["LocusAssemblies .bacz\n(GFA graphs + SafeWalker walks)"]
-    TSV["KaptorTsv / kaptor tsv\n(Rust columnar TSV / CSV)"]
+    TSV["Tabular Export\n(KaptorTsv / kaptor tsv)"]
 
+    DB --> S0
+    IN --> S0
+    S0 --> S1
     DB --> S1
-    IN --> S1
     S1 --> H1
     DB --> S2
     H1 --> S2
@@ -47,10 +50,10 @@ Reference schemes are compiled from [Kaptive](https://github.com/klebgenomics/Ka
 
 ## Read Ingestion and Uncapped Screening (`ReadIngestor` and `ReadScreener`)
 
-[`ReadIngestor`][kaptor.pipeline.ReadIngestor] unifies single-end, dual-file paired (`R1 R2`), auto-detected interleaved [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), standalone or hybrid `--long` inputs, `.bacz` stage archives, and non-seekable `stdin` pipes:
+[`ReadIngestor`][kaptor.pipeline.ReadIngestor] unifies single-end, dual-file paired (`R1 R2`), auto-detected interleaved [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), standalone or hybrid `--long` inputs, `.bacz` result archives, and non-seekable `stdin` pipes:
 
-- **Adaptive Rust FASTQ sieving:** local FASTQ files under the direct-read size ceiling load through baclib's native C `libz`/BGZF/Zstd + Rayon `FastqReader.load()` path, while larger multi-gigabyte files and live `stdin` pipes stream in 64 MiB chunks so every chunk supplies thousands of reads to Rayon's parallel Bloom sieve.
-- **Length-aware Bloom gating and trimming:** a 64 KiB header peek checks whether an unpaired or `--long` FASTQ carries reads at least 1,000 bp long, selecting a higher Bloom hit threshold for long reads to suppress Poisson false positives across multi-kilobase reads while preserving high sensitivity on short reads. `ReadInfo.IS_LONG` is stamped automatically on long-read inputs, and `ReadTrimmer` runs strictly on short reads (`~reads.is_long_mask`).
+- **Adaptive Rust FASTQ sieving:** local FASTQ files under the direct-read size ceiling load through baclib's native C `libz`/BGZF/Zstd + Rayon `FastqReader.load()` path, while larger multi-gigabyte files and live `stdin` pipes stream in 64 MiB chunks. Passing `seeder=dbs.seeder` probes only the canonical `(k, w)` minimizers stored in `Databases.bloom_filter()` rather than every dense rolling k-mer, cutting Bloom lookups and false-positive trials roughly 6-fold.
+- **Error-model Bloom gating, chemistry stamping, and trimming:** a 64 KiB header peek checks whether an unpaired or `--long` FASTQ carries reads at least 1,000 bp long and derives divergence-tolerant hit floors from `ErrorModel.min_seed_hits` against `dbs.seeder`. `ReadInfo.IS_LONG` and default `ReadInfo.CHEMISTRY` (`ONT` vs `ILLUMINA` when `UNKNOWN`) are stamped automatically, and `ReadTrimmer` runs strictly on short reads (`~reads.is_long_mask`).
 - **Uncapped equivalence-class screening:** [`ReadScreener`][kaptor.screen.ReadScreener] matches read minimizers against `Databases.colored_seeds` via `Pseudoaligner` with no secondary-hit cap, preventing conserved flanking genes (`galF`, `ugd`, `rmlABCD`) from starving higher-indexed loci. Exposure-normalized sparse deconvolution shortlists candidates using both rate and depth-invariant relative proportion thresholds, then prunes off-target long reads against candidate seeds via a parallel Rust `UInt64Index` while leaving Bloom-sieved short reads intact for downstream diverged-gene mapping and mate rescue.
 
 The resulting [`ScreenHits`][kaptor.screen.ScreenHits] batch embeds the compact sieved `Reads` in `_shared_fields`, letting `kaptor screen | kaptor type` pass one `.bacz` stream without re-reading raw FASTQ files.
@@ -60,7 +63,7 @@ The resulting [`ScreenHits`][kaptor.screen.ScreenHits] batch embeds the compact 
 [`LocusTyper`][kaptor.typing.LocusTyper] builds a targeted `MapIndex` over only the shortlisted candidate loci and runs `ReadMapper` with `max_secondary` scaled to the candidate count so multi-mapping reads across homologous flanks are never truncated.
 
 - **Mixture deconvolution and mosaic pruning:** `ReadMappings.deconvolve` solves an exposure-normalized [expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or [variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) mixture model with block-local [Bayesian information criterion](https://en.wikipedia.org/wiki/Bayesian_information_criterion) backward pruning, eliminating chimeric mosaic ghosts while assigning fractional posterior weights to shared reads.
-- **Physical and coding integrity directly from alignments:** using posterior-weighted alignments, kaptor evaluates per-CDS `IntervalCoverages`, adjacent-gene `JunctionSupports` (tiling wide non-coding promoters such as `cpsACP` to `wzi` in 150 bp windows), interior soft-clip `Breakpoints` (excluding reference boundary overhangs), and continuous plus dominant-allele phased coding consequences (`Variants.csq` and `mutated_proteins` under bacterial Table 11, adapting `min_qual` automatically for dummy-quality SRA runs).
+- **Physical and coding integrity directly from alignments:** using posterior-weighted alignments, kaptor evaluates per-CDS `IntervalCoverages`, adjacent-gene `JunctionSupports` (tiling wide non-coding promoters such as `cpsACP` to `wzi` in 150 bp windows), interior soft-clip `Breakpoints` (excluding reference boundary overhangs), and phased coding consequences (`Variants.csq` and `mutated_proteins` under bacterial Table 11). On single-platform runs, `LocusTyper` fits an empirical run `ErrorModel` (`ErrorModel.from_alignments(..., mask_variants=True)`) to calibrate homopolymer stutter and Phred likelihoods; on hybrid short+long runs, `error_model="auto"` applies per-read `ReadInfo.CHEMISTRY` likelihoods in Rust.
 - **Noise suppression and read recruitment:** 1–2 ORF mobile-element hitchhikers are rejected below the 25% partial completeness floor, incomplete intra-scheme allelic shadows sharing at least 60% amino-acid identity across every covered gene with a complete dominant call are pruned, and surviving calls recruit their posterior-supporting templates with intact mate pairs via `Reads.select_templates` into [`LocusCalls`][kaptor.typing.LocusCalls].
 
 ## Targeted Locus Assembly (`LocusAssembler` and `LocusAssemblies`)
@@ -76,7 +79,7 @@ The resulting [`ScreenHits`][kaptor.screen.ScreenHits] batch embeds the compact 
 Every kaptor `.bacz` container has a matching `TsvWriter` subclass in [`kaptor.tsv`][kaptor.tsv] backed by baclib's Rayon-parallel Rust columnar formatter:
 
 - **[`LocusCallsTsvWriter`][kaptor.tsv.LocusCallsTsvWriter] (`calls`):** tidy 1-row-per-called-locus schema keyed on `(sample, db, locus)` with all bounded ratios (`scheme_proportion`, `sample_proportion`, `completeness`, `coverage`, `identity`) normalized to [0.0, 1.0], closed gene-state counts (`genes_found`, `genes_total`, `partial_genes`, `missing_genes`, `novel_genes`, `truncated_genes`), and pipe-joined `TypingProblem` `flags` (`NONE` when clean).
-- **[`ScreenHitsTsvWriter`][kaptor.tsv.ScreenHitsTsvWriter] (`hits`):** Stage-1 candidate-locus screening table keyed on `(sample, db, locus)`.
+- **[`ScreenHitsTsvWriter`][kaptor.tsv.ScreenHitsTsvWriter] (`hits`):** candidate-locus screening table keyed on `(sample, db, locus)`.
 - **[`LocusAssembliesTsvWriter`][kaptor.tsv.LocusAssembliesTsvWriter] (`loci`, `unitigs`, `links`):** multi-table assembly graph projections joined to calls via `(sample, db, locus)`.
 - **[`DatabasesTsvWriter`][kaptor.tsv.DatabasesTsvWriter] (`databases`, `loci`):** reference store metadata (keyed on `db` with [0.0, 1.0] `id_threshold`) and per-locus reference summary with SIMD-computed `gc`.
 - **[`KaptorTsv`][kaptor.tsv.KaptorTsv] (`kaptor tsv`):** auto-detects the `.bacz` batch type, validates homogeneity across multi-archive cohort inputs (`kaptor tsv runs/*.bacz -o cohort.tsv.zst`), streams Row Groups under a single header, and auto-switches to `,` for `.csv` outputs (or explicit `--sep`).

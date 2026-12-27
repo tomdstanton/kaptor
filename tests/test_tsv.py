@@ -8,8 +8,9 @@ from typing import Any
 
 import pytest
 from baclib.io.auto import BioIO
+from baclib.io.fastq import FastqWriter
 from baclib.io.tsv import TsvWriter
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 
 from kaptor.assemble import LocusAssembler, LocusAssemblies
 from kaptor.cli import App
@@ -24,7 +25,7 @@ from kaptor.tsv import (
     ScreenHitsTsvWriter,
 )
 from kaptor.typing import GeneCall, GeneCalls, GeneState, LocusCall, LocusCalls, TypingProblem
-from tests.conftest import simulate_paired_reads, write_paired_fastq
+from tests.conftest import simulate_paired_reads
 
 
 def _make_sample_calls() -> LocusCalls:
@@ -232,7 +233,7 @@ def test_cli_tsv_pipe_and_multi_file_cohort(
 
     reads = simulate_paired_reads([(sim_panel["seqs"]["sim_a_k:KL1"], 35.0)], seed=402)
     fq1, fq2 = tmp_path / "iso1_R1.fastq.gz", tmp_path / "iso1_R2.fastq.gz"
-    write_paired_fastq(reads, fq1, fq2, gzip_out=True)
+    FastqWriter.to_paired_files(reads, fq1, fq2)
 
     calls_bacz = tmp_path / "iso1_calls.bacz"
     App.CLI.run(["type", str(fq1), str(fq2), "--store", str(store), "-o", str(calls_bacz)])

@@ -1,19 +1,20 @@
-"""Tests for Stage-1 uncapped seed equivalence-class screening (`ScreenHits` and `ReadScreener`)."""
+"""Tests for candidate-locus screening (`ScreenHits` and `ReadScreener`)."""
 
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from baclib.io.auto import BioIO
-from baclib.io.fastq import FastqReader
-from baclib.seq.hashing import NtHash2
+from baclib.io.fastq import FastqReader, FastqWriter
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.models import Reads
+from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.db import Databases
 from kaptor.pipeline import KaptorPipeline
 from kaptor.screen import ReadScreener, ScreenHits
-from tests.conftest import make_dna, simulate_paired_reads, write_paired_fastq
+from tests.conftest import make_dna, simulate_paired_reads
 
 
 def test_screener_in_memory_and_bacz_roundtrip(sim_panel: dict[str, Any], tmp_path: Path) -> None:
@@ -58,13 +59,11 @@ def test_screener_streaming_bloom_gzip_and_interleaved(sim_panel: dict[str, Any]
     r1 = tmp_path / "mix_R1.fastq.gz"
     r2 = tmp_path / "mix_R2.fastq.gz"
     inter = tmp_path / "mix_interleaved.fastq.gz"
-    write_paired_fastq(reads, r1, r2, gzip_out=True)
-    write_paired_fastq(reads, inter, None, gzip_out=True)
+    FastqWriter.to_paired_files(reads, r1, r2)
+    BioIO.write(inter, reads, fmt="fastq")
 
     bf = dbs.bloom_filter()
-    with FastqReader.from_paired(
-        r1, r2, bloom=bf, hasher=NtHash2.DNA, k=dbs.seed_k, canonical=True, min_hits=1, pair_mode="any"
-    ) as rdr:
+    with FastqReader.from_paired(r1, r2, bloom=bf, seeder=dbs.seeder, min_hits=1, pair_mode="any") as rdr:
         stream_hits = ReadScreener().screen_batches(rdr.iter_batches(batch_size=128), dbs, sample="mix")
     qnames = dbs.qualified_locus_names[stream_hits.candidate_indices].tolist()
     assert b"sim_a_k:KL1" in qnames and b"sim_b_k:KL1" in qnames
@@ -82,18 +81,17 @@ def test_screener_streaming_bloom_gzip_and_interleaved(sim_panel: dict[str, Any]
 
 
 def test_screener_prunes_offtarget_long_reads(sim_panel: dict[str, Any]) -> None:
-    """Long reads lacking candidate-locus minimizer hits are pruned while target long reads remain intact."""
+    """Noisy ONT long reads lacking candidate-locus minimizer hits are pruned while target ONT reads remain intact."""
     dbs: Databases = sim_panel["dbs"]
     kl1 = sim_panel["seqs"]["sim_a_k:KL1"]
-    target_seqs = [kl1] * 6
-    noise_seqs = [make_dna(3_000, seed=910 + i) for i in range(12)]
-    all_seqs = target_seqs + noise_seqs
-    long_reads = Reads.from_seqs(
-        Seqs.from_parts([f"lr{i}".encode() for i in range(len(all_seqs))], all_seqs),
-        is_long=True,
-    )
+    ont_sim = ReadSimulator(error_model=ErrorModel.ONT, n_fragments=8, read_length=2400, length_std=100.0, seed=910)
+    target_reads = ont_sim(Seqs.from_parts([b"KL1"], [kl1]))
+    noise_reads = ReadSimulator(
+        error_model=ErrorModel.ONT, n_fragments=12, read_length=2400, length_std=100.0, seed=911
+    )(Seqs.from_parts([b"noise"], [make_dna(6_000, seed=912)]))
+    long_reads = Reads.concat([target_reads, noise_reads])
     hits = ReadScreener()(long_reads, dbs, sample="ont_prune")
     qnames = dbs.qualified_locus_names[hits.candidate_indices].tolist()
     assert b"sim_a_k:KL1" in qnames
-    assert len(hits.reads) == len(target_seqs)
+    assert len(hits.reads) == len(target_reads)
     assert bool(hits.reads.is_long_mask.all())

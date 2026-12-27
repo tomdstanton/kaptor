@@ -38,7 +38,7 @@ Every called scheme proportion landed within 0.5 percentage points of the single
 
 ## Core Engine Microbenchmarks
 
-Synthetic in-memory stage timings from [pytest-benchmark](https://pytest-benchmark.readthedocs.io/) (`benchmarks/test_benchmarks.py`):
+Synthetic in-memory step timings from [pytest-benchmark](https://pytest-benchmark.readthedocs.io/) (`benchmarks/test_benchmarks.py`):
 
 | Benchmark | Median | Mean | StdDev | Throughput (OPS) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -52,7 +52,7 @@ Synthetic in-memory stage timings from [pytest-benchmark](https://pytest-benchma
 # Run the pytest-benchmark suite
 just bench
 
-# Profile stage-by-stage timing on any local FASTQ file
+# Profile per-step timing on any local FASTQ file
 kaptor --verbose type sample_R1.fastq.gz sample_R2.fastq.gz -o calls.bacz --json
 kaptor --verbose assemble calls.bacz -o assemblies.bacz --json
 

@@ -1,12 +1,10 @@
-r"""End-to-end 3-stage `.bacz` read-typing and assembly pipeline ([`StageEvent`][kaptor.pipeline.StageEvent], [`ReadIngestor`][kaptor.pipeline.ReadIngestor], [`KaptorPipeline`][kaptor.pipeline.KaptorPipeline]).
+r"""Composable read screening, locus typing, and targeted assembly pipeline ([`StepEvent`][kaptor.pipeline.StepEvent], [`ReadIngestor`][kaptor.pipeline.ReadIngestor], [`KaptorPipeline`][kaptor.pipeline.KaptorPipeline]).
 
-Coordinates [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter)-sieved read ingestion across
-single-end, paired-end (`R1 R2`), auto-detected interleaved [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format),
-[FASTA](https://en.wikipedia.org/wiki/FASTA_format), [GFA](https://gfa-spec.github.io/GFA-spec/),
-standalone or hybrid `--long`, `stdin`, and upstream `.bacz` stage archives (`Reads`,
-[`ScreenHits`][kaptor.screen.ScreenHits], [`LocusCalls`][kaptor.typing.LocusCalls],
-[`LocusAssemblies`][kaptor.assemble.LocusAssemblies]) so every CLI stage operates one stream in,
-one stream out.
+Coordinates read loading and filtering across single-end, paired-end (`R1 R2`), interleaved
+[FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), [FASTA](https://en.wikipedia.org/wiki/FASTA_format),
+[GFA](https://gfa-spec.github.io/GFA-spec/), standalone or hybrid `--long`, `stdin`, and saved
+`.bacz` result files (`Reads`, [`ScreenHits`][kaptor.screen.ScreenHits],
+[`LocusCalls`][kaptor.typing.LocusCalls], [`LocusAssemblies`][kaptor.assemble.LocusAssemblies]).
 """
 
 import time
@@ -23,7 +21,10 @@ from baclib.io.base import BioFormat, _BaseIO
 from baclib.io.fastq import FastqReader
 from baclib.pipeline import Pipeline
 from baclib.seq.hashing import NtHash2
-from baclib.seq.reads import ReadInfo, Reads, ReadTrimmer
+from baclib.seq.kmers.seeds import MinimizerSeeder
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.models import ReadChemistry, ReadInfo, Reads
+from baclib.seq.reads.qc import ReadTrimmer
 
 from kaptor.assemble import LocusAssembler, LocusAssemblies
 from kaptor.db import Databases
@@ -32,25 +33,22 @@ from kaptor.typing import LocusCalls, LocusTyper
 
 
 @dataclass(frozen=True, slots=True)
-class StageEvent:
-    r"""Immutable stage-completion telemetry event emitted during pipeline execution."""
+class StepEvent:
+    r"""Immutable timing and summary event emitted as each pipeline step finishes."""
 
-    stage: str
+    step: str
     elapsed_s: float
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
 class ReadIngestor:
-    r"""Single-sample read ingestion, long-read stamping, [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving, and short-read trimming.
+    r"""Read loading, pre-filtering, platform tagging, and short-read quality trimming for one sample.
 
-    Supports single-end, auto-interleaved paired-end, dual-file paired (`R1 R2`), standalone or
-    hybrid `--long`, `.bacz` archives, and single-peek non-seekable `stdin` streams. Local FASTQ
-    files below the direct-read size ceiling load via native [Rust](https://www.rust-lang.org/)
-    decompression (`BioIO.read`), while larger multi-gigabyte files and pipes stream in 64 MiB
-    chunks for multi-core [Rayon](https://github.com/rayon-rs/rayon) sieving. `ReadInfo.IS_LONG` is
-    stamped unconditionally on `--long` inputs and across unpaired chunks containing reads at least
-    `AUTO_LONG_MIN_BP` bases long; `ReadTrimmer` runs strictly on short reads.
+    Handles single-end, auto-detected interleaved paired-end, two-file paired (`R1 R2`), long-read
+    (`--long`), saved `.bacz` archives, and piped `stdin` streams. Off-target reads are filtered out
+    while streaming, long reads are tagged automatically when reads reach `AUTO_LONG_MIN_BP`, and
+    short-read quality trimming runs only on non-long reads.
     """
 
     type InterleavedMode = bool | Literal["auto"]
@@ -64,13 +62,15 @@ class ReadIngestor:
     FASTQ_CHUNK_BYTES: ClassVar[int] = 64 * 1024 * 1024
     DIRECT_GZIP_MAX_BYTES: ClassVar[int] = 500 * 1024 * 1024
     DIRECT_PLAIN_MAX_BYTES: ClassVar[int] = 3_800_000_000
+    _SHORT_BLOOM_DIVERGENCE: ClassVar[float] = 0.06
+    _LONG_BLOOM_DIVERGENCE: ClassVar[float] = 0.07
 
     trimmer: ReadTrimmer | None = ReadTrimmer(min_length=31)
     batch_size: int = 65_536
     interleaved: ReadIngestor.InterleavedMode = "auto"
     bloom_fpr: float = 0.0001
-    min_bloom_hits: int = 3
-    long_min_bloom_hits: int = 8
+    min_bloom_hits: int | None = None
+    long_min_bloom_hits: int | None = None
 
     @classmethod
     def is_stdin(cls, value: Any) -> bool:
@@ -143,14 +143,24 @@ class ReadIngestor:
 
     @classmethod
     def stamp_long_reads(cls, reads: Reads, *, force: bool = False) -> Reads:
-        r"""Set `ReadInfo.IS_LONG` on forced `--long` records or unpaired chunks reaching `AUTO_LONG_MIN_BP`."""
+        r"""Stamp `ReadInfo.IS_LONG` and populate `UNKNOWN` `ReadInfo.CHEMISTRY` (`ONT` vs `ILLUMINA`)."""
         if len(reads) == 0:
             return reads
-        should_stamp = force or (reads.n_pairs == 0 and bool(np.any(reads.lengths >= cls.AUTO_LONG_MIN_BP)))
-        if not should_stamp or bool(reads.is_long_mask.all()):
-            return reads
+        infos = reads.infos
         long_bit = np.uint32(ReadInfo.IS_LONG.encode(1))
-        return reads.replace(infos=reads.infos | long_bit)
+        should_long = force or (reads.n_pairs == 0 and bool(np.any(reads.lengths >= cls.AUTO_LONG_MIN_BP)))
+        if should_long and not bool(reads.is_long_mask.all()):
+            infos = infos | long_bit
+        unk_mask = ReadInfo.CHEMISTRY.extract_array(infos) == np.uint32(0)
+        if bool(np.any(unk_mask)):
+            is_long_arr = (infos & long_bit) != np.uint32(0)
+            chem_bits = np.where(
+                is_long_arr,
+                np.uint32(ReadInfo.CHEMISTRY.pack(int(ReadChemistry.ONT))),
+                np.uint32(ReadInfo.CHEMISTRY.pack(int(ReadChemistry.ILLUMINA))),
+            )
+            infos = np.where(unk_mask, infos | chem_bits, infos)
+        return reads if infos is reads.infos else reads.replace(infos=infos)
 
     def trim_reads(self, reads: Reads) -> Reads:
         r"""Apply short-read `ReadTrimmer` strictly to non-long reads (`~reads.is_long_mask`)."""
@@ -189,14 +199,39 @@ class ReadIngestor:
                 return first_seq_len >= cls.AUTO_LONG_MIN_BP
         return False
 
+    def _effective_bloom_hits(self, seeder: MinimizerSeeder | None, *, is_long: bool) -> int:
+        if is_long and self.long_min_bloom_hits is not None:
+            return int(self.long_min_bloom_hits)
+        if not is_long and self.min_bloom_hits is not None:
+            return int(self.min_bloom_hits)
+        if seeder is None:
+            return 6 if is_long else 2
+        if is_long:
+            ont_div = ErrorModel.ONT.replace(sub_rate=ErrorModel.ONT.sub_rate + self._LONG_BLOOM_DIVERGENCE)
+            return ont_div.min_seed_hits(self.AUTO_LONG_MIN_BP, seeder, recall=0.99)
+        ill_div = ErrorModel.ILLUMINA.replace(sub_rate=ErrorModel.ILLUMINA.sub_rate + self._SHORT_BLOOM_DIVERGENCE)
+        return max(2, ill_div.min_seed_hits(150, seeder, recall=0.99))
+
     @staticmethod
-    def _fastq_bloom_kwargs(bloom: BloomFilter | None, seed_k: int, *, min_hits: int) -> dict[str, Any]:
+    def _fastq_bloom_kwargs(
+        bloom: BloomFilter | None,
+        seeder: MinimizerSeeder | None,
+        *,
+        min_hits: int,
+    ) -> dict[str, Any]:
         if bloom is None:
             return {}
+        if seeder is not None:
+            return {
+                "bloom": bloom,
+                "seeder": seeder,
+                "min_hits": min_hits,
+                "pair_mode": "any",
+            }
         return {
             "bloom": bloom,
             "hasher": NtHash2.DNA,
-            "k": seed_k,
+            "k": 21,
             "canonical": True,
             "min_hits": min_hits,
             "pair_mode": "any",
@@ -225,7 +260,7 @@ class ReadIngestor:
         fmt: BioFormat,
         peek: bytes,
         bloom: BloomFilter | None,
-        seed_k: int,
+        seeder: MinimizerSeeder | None,
         is_long: bool | None = None,
         interleaved: InterleavedMode | None = None,
         trim: bool = True,
@@ -233,15 +268,12 @@ class ReadIngestor:
         force_long = bool(is_long)
         if fmt is BioFormat.FASTQ:
             eff_inter = self.interleaved if interleaved is None else interleaved
-            eff_min_hits = (
-                self.long_min_bloom_hits
-                if self._peek_is_long_fastq(peek, force_long=force_long)
-                else self.min_bloom_hits
-            )
+            eff_long = self._peek_is_long_fastq(peek, force_long=force_long)
+            eff_min_hits = self._effective_bloom_hits(seeder, is_long=eff_long)
             fastq_kw: dict[str, Any] = {
                 "interleaved": eff_inter,
                 "is_long": is_long,
-                **self._fastq_bloom_kwargs(bloom, seed_k, min_hits=eff_min_hits),
+                **self._fastq_bloom_kwargs(bloom, seeder, min_hits=eff_min_hits),
             }
             if self._can_direct_read_fastq(path):
                 loaded = BioIO.read(path, Reads, fmt=BioFormat.FASTQ, **fastq_kw)
@@ -276,7 +308,7 @@ class ReadIngestor:
         *,
         source: Any,
         bloom: BloomFilter | None,
-        seed_k: int,
+        seeder: MinimizerSeeder | None,
         is_long: bool | None = None,
         interleaved: InterleavedMode | None = None,
         trim: bool = True,
@@ -291,15 +323,12 @@ class ReadIngestor:
         force_long = bool(is_long)
         if fmt is BioFormat.FASTQ:
             eff_inter = self.interleaved if interleaved is None else interleaved
-            eff_min_hits = (
-                self.long_min_bloom_hits
-                if self._peek_is_long_fastq(peek, force_long=force_long)
-                else self.min_bloom_hits
-            )
+            eff_long = self._peek_is_long_fastq(peek, force_long=force_long)
+            eff_min_hits = self._effective_bloom_hits(seeder, is_long=eff_long)
             fastq_kw: dict[str, Any] = {
                 "interleaved": eff_inter,
                 "is_long": is_long,
-                **self._fastq_bloom_kwargs(bloom, seed_k, min_hits=eff_min_hits),
+                **self._fastq_bloom_kwargs(bloom, seeder, min_hits=eff_min_hits),
             }
             for chunk in BioIO.iter_batches(
                 stream,
@@ -335,12 +364,14 @@ class ReadIngestor:
         *,
         long_reads: Any = None,
         bloom: BloomFilter | None = None,
-        seed_k: int = 31,
+        seeder: MinimizerSeeder | None = None,
     ) -> Reads:
         r"""Ingest 0/1/2 primary inputs plus optional `--long` into one unified `Reads` batch."""
         parts: list[Reads] = []
         if len(items) == 2:
-            pair_kw = self._fastq_bloom_kwargs(bloom, seed_k, min_hits=self.min_bloom_hits)
+            pair_kw = self._fastq_bloom_kwargs(
+                bloom, seeder, min_hits=self._effective_bloom_hits(seeder, is_long=False)
+            )
             if (
                 self.is_local_path(items[0])
                 and self.is_local_path(items[1])
@@ -372,7 +403,7 @@ class ReadIngestor:
                     fmt=fmt0,
                     peek=peek0,
                     bloom=bloom,
-                    seed_k=seed_k,
+                    seeder=seeder,
                     is_long=None,
                     trim=True,
                 )
@@ -382,7 +413,7 @@ class ReadIngestor:
                         stream,
                         source=items[0],
                         bloom=bloom,
-                        seed_k=seed_k,
+                        seeder=seeder,
                         is_long=None,
                         trim=True,
                     )
@@ -398,7 +429,7 @@ class ReadIngestor:
                     fmt=fmtl,
                     peek=peekl,
                     bloom=bloom,
-                    seed_k=seed_k,
+                    seeder=seeder,
                     is_long=True,
                     interleaved=False,
                     trim=False,
@@ -409,7 +440,7 @@ class ReadIngestor:
                         stream,
                         source=long_reads,
                         bloom=bloom,
-                        seed_k=seed_k,
+                        seeder=seeder,
                         is_long=True,
                         interleaved=False,
                         trim=False,
@@ -425,7 +456,7 @@ class ReadIngestor:
         self,
         source: Any,
         *,
-        get_bloom_and_k: Callable[[], tuple[BloomFilter | None, int]],
+        get_bloom_and_seeder: Callable[[], tuple[BloomFilter | None, MinimizerSeeder | None]],
     ) -> tuple[Any | None, Reads | None]:
         r"""Peek once on `source` (safe for non-seekable `stdin`): return `(bacz_obj, None)` or `(None, sieved_reads)`."""
         if self.is_local_path(source):
@@ -434,15 +465,15 @@ class ReadIngestor:
             if fmt is BioFormat.BACZ:
                 with BaczReader.from_file(path) as rdr:
                     return rdr.load(), None
-            bloom, seed_k = get_bloom_and_k()
-            if bloom is None and seed_k <= 0:
+            bloom, seeder = get_bloom_and_seeder()
+            if bloom is None and seeder is None:
                 return None, Reads.empty()
             sieved = self._sieve_local_path(
                 path,
                 fmt=fmt,
                 peek=peek,
                 bloom=bloom,
-                seed_k=seed_k,
+                seeder=seeder,
                 is_long=None,
                 trim=True,
             )
@@ -451,14 +482,14 @@ class ReadIngestor:
             if BaczReader.sniff(stream.peek(self.PEEK_BYTES)):
                 with BaczReader(stream) as rdr:
                     return rdr.load(), None
-            bloom, seed_k = get_bloom_and_k()
-            if bloom is None and seed_k <= 0:
+            bloom, seeder = get_bloom_and_seeder()
+            if bloom is None and seeder is None:
                 return None, Reads.empty()
             sieved = self.sieve_from_stream(
                 stream,
                 source=source,
                 bloom=bloom,
-                seed_k=seed_k,
+                seeder=seeder,
                 is_long=None,
                 trim=True,
             )
@@ -466,14 +497,14 @@ class ReadIngestor:
 
 
 class KaptorPipeline(Pipeline[Reads, LocusCalls]):
-    r"""Configured 3-stage pipeline (`screen`, `type`, `assemble`) over reads and `.bacz` archives.
+    r"""Composable read screening, locus typing, and targeted assembly pipeline.
 
     Attributes:
-        dbs: Bound [`Databases`][kaptor.db.Databases] panel used when `dbs` is omitted at call time.
-        trimmer: Optional `ReadTrimmer` applied strictly to short reads before screening and typing.
-        screener: Stage-1 [`ReadScreener`][kaptor.screen.ReadScreener] shortlisting candidate loci.
-        typer: Stage-2 [`LocusTyper`][kaptor.typing.LocusTyper] running competitive deconvolution and QC.
-        assembler: Stage-3 [`LocusAssembler`][kaptor.assemble.LocusAssembler] building per-locus graphs.
+        dbs: Reference [`Databases`][kaptor.db.Databases] searched when `dbs` is not passed per call.
+        trimmer: Optional `ReadTrimmer` applied to short reads before screening and typing.
+        screener: [`ReadScreener`][kaptor.screen.ReadScreener] that shortlists candidate loci.
+        typer: [`LocusTyper`][kaptor.typing.LocusTyper] that types loci and estimates strain proportions.
+        assembler: [`LocusAssembler`][kaptor.assemble.LocusAssembler] that assembles matched locus reads.
 
     Examples:
         Run typing and targeted locus assembly from paired-end FASTQ files:
@@ -518,14 +549,14 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         )
 
     @staticmethod
-    def _emit_stage(
-        on_stage: Callable[[StageEvent], None] | None,
-        stage: str,
+    def _emit_step(
+        on_step: Callable[[StepEvent], None] | None,
+        step: str,
         t0: float,
         **metrics: Any,
     ) -> None:
-        if on_stage is not None:
-            on_stage(StageEvent(stage=stage, elapsed_s=time.perf_counter() - t0, metrics=metrics))
+        if on_step is not None:
+            on_step(StepEvent(step=step, elapsed_s=time.perf_counter() - t0, metrics=metrics))
 
     @staticmethod
     def _sieve_metrics(sieved: Reads) -> dict[str, int]:
@@ -569,9 +600,9 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-        on_stage: Callable[[StageEvent], None] | None = None,
+        on_step: Callable[[StepEvent], None] | None = None,
     ) -> ScreenHits:
-        r"""Run Stage-1 Bloom sieving and uncapped equivalence-class screening into [`ScreenHits`][kaptor.screen.ScreenHits]."""
+        r"""Pre-filter reads and shortlist candidate loci into [`ScreenHits`][kaptor.screen.ScreenHits]."""
         eff_dbs = self.dbs if dbs is None else dbs
         ing = self._ingestor(batch_size=batch_size, interleaved=interleaved, bloom_fpr=bloom_fpr)
         items = ing.normalize_inputs(inputs, long_reads=long_reads)
@@ -581,27 +612,29 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             t_sieve = time.perf_counter()
             loaded, sieved = ing.ingest_single_or_bacz(
                 items[0],
-                get_bloom_and_k=lambda: (
-                    (eff_dbs.bloom_filter(fpr=bloom_fpr), eff_dbs.seed_k) if len(eff_dbs.active_loci) > 0 else (None, 0)
+                get_bloom_and_seeder=lambda: (
+                    (eff_dbs.bloom_filter(fpr=bloom_fpr), eff_dbs.seeder)
+                    if len(eff_dbs.active_loci) > 0
+                    else (None, None)
                 ),
             )
             if isinstance(loaded, ScreenHits):
-                self._emit_stage(on_stage, "screen", t_sieve, candidates=len(loaded), reads=len(loaded.reads))
+                self._emit_step(on_step, "screen", t_sieve, candidates=len(loaded), reads=len(loaded.reads))
                 return loaded
             if isinstance(loaded, Reads):
                 if len(eff_dbs.active_loci) == 0:
                     return ScreenHits.empty()
                 prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
                 hits = self.screener(prepared, eff_dbs, sample=eff_sample)
-                self._emit_stage(on_stage, "screen", t_sieve, candidates=len(hits), reads=len(hits.reads))
+                self._emit_step(on_step, "screen", t_sieve, candidates=len(hits), reads=len(hits.reads))
                 return hits
             if loaded is not None:
                 raise TypeError(f"`screen` expects reads or `ScreenHits`, got `{type(loaded).__name__}` `.bacz`.")
             assert sieved is not None
-            self._emit_stage(on_stage, "sieve", t_sieve, **self._sieve_metrics(sieved))
+            self._emit_step(on_step, "sieve", t_sieve, **self._sieve_metrics(sieved))
             t_scr = time.perf_counter()
             hits = self.screener(sieved, eff_dbs, sample=eff_sample)
-            self._emit_stage(on_stage, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
+            self._emit_step(on_step, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
             return hits
 
         if len(eff_dbs.active_loci) == 0:
@@ -611,12 +644,12 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             items,
             long_reads=long_reads,
             bloom=eff_dbs.bloom_filter(fpr=bloom_fpr),
-            seed_k=eff_dbs.seed_k,
+            seeder=eff_dbs.seeder,
         )
-        self._emit_stage(on_stage, "sieve", t_sieve, **self._sieve_metrics(sieved))
+        self._emit_step(on_step, "sieve", t_sieve, **self._sieve_metrics(sieved))
         t_scr = time.perf_counter()
         hits = self.screener(sieved, eff_dbs, sample=eff_sample)
-        self._emit_stage(on_stage, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
+        self._emit_step(on_step, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
         return hits
 
     def run_type(
@@ -629,9 +662,9 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-        on_stage: Callable[[StageEvent], None] | None = None,
+        on_step: Callable[[StepEvent], None] | None = None,
     ) -> LocusCalls:
-        r"""Run Stage-2 locus typing and mixture deconvolution from raw reads, `Reads` `.bacz`, or `ScreenHits` `.bacz`."""
+        r"""Type loci and estimate strain proportions from reads, `Reads` `.bacz`, or `ScreenHits` `.bacz`."""
         eff_dbs = self.dbs if dbs is None else dbs
         ing = self._ingestor(batch_size=batch_size, interleaved=interleaved, bloom_fpr=bloom_fpr)
         items = ing.normalize_inputs(inputs, long_reads=long_reads)
@@ -640,37 +673,39 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             t0 = time.perf_counter()
             loaded, sieved = ing.ingest_single_or_bacz(
                 items[0],
-                get_bloom_and_k=lambda: (
-                    (eff_dbs.bloom_filter(fpr=bloom_fpr), eff_dbs.seed_k) if len(eff_dbs.active_loci) > 0 else (None, 0)
+                get_bloom_and_seeder=lambda: (
+                    (eff_dbs.bloom_filter(fpr=bloom_fpr), eff_dbs.seeder)
+                    if len(eff_dbs.active_loci) > 0
+                    else (None, None)
                 ),
             )
             if isinstance(loaded, LocusCalls):
-                self._emit_stage(on_stage, "type", t0, calls=len(loaded))
+                self._emit_step(on_step, "type", t0, calls=len(loaded))
                 return loaded
             if isinstance(loaded, ScreenHits):
                 calls = self.typer.type_screened(loaded, eff_dbs, sample=sample)
-                self._emit_stage(on_stage, "type", t0, calls=len(calls), recruited=len(calls.recruited_reads))
+                self._emit_step(on_step, "type", t0, calls=len(calls), recruited=len(calls.recruited_reads))
                 return calls
             if isinstance(loaded, Reads):
                 eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
                 prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
                 hits = self.screener(prepared, eff_dbs, sample=eff_sample)
-                self._emit_stage(on_stage, "screen", t0, candidates=len(hits), reads=len(hits.reads))
+                self._emit_step(on_step, "screen", t0, candidates=len(hits), reads=len(hits.reads))
                 t_ty = time.perf_counter()
                 calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
-                self._emit_stage(on_stage, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
+                self._emit_step(on_step, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
                 return calls
             if loaded is not None:
                 raise TypeError(f"`type` expects reads, `ScreenHits`, or `LocusCalls`, got `{type(loaded).__name__}`.")
             assert sieved is not None
             eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
-            self._emit_stage(on_stage, "sieve", t0, **self._sieve_metrics(sieved))
+            self._emit_step(on_step, "sieve", t0, **self._sieve_metrics(sieved))
             t_scr = time.perf_counter()
             hits = self.screener(sieved, eff_dbs, sample=eff_sample)
-            self._emit_stage(on_stage, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
+            self._emit_step(on_step, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
             t_ty = time.perf_counter()
             calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
-            self._emit_stage(on_stage, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
+            self._emit_step(on_step, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
             return calls
 
         hits = self.run_screen(
@@ -681,11 +716,11 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             batch_size=batch_size,
             interleaved=interleaved,
             bloom_fpr=bloom_fpr,
-            on_stage=on_stage,
+            on_step=on_step,
         )
         t_ty = time.perf_counter()
         calls = self.typer.type_screened(hits, eff_dbs, sample=sample)
-        self._emit_stage(on_stage, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
+        self._emit_step(on_step, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
         return calls
 
     def run_assemble(
@@ -699,9 +734,9 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-        on_stage: Callable[[StageEvent], None] | None = None,
+        on_step: Callable[[StepEvent], None] | None = None,
     ) -> LocusAssemblies:
-        r"""Run Stage-3 targeted cDBG locus assembly from `LocusCalls` `.bacz`, `ScreenHits` `.bacz`, or raw reads."""
+        r"""Assemble matched locus reads from `LocusCalls` `.bacz`, `ScreenHits` `.bacz`, or raw reads."""
         ing = self._ingestor(batch_size=batch_size, interleaved=interleaved, bloom_fpr=bloom_fpr)
         items = ing.normalize_inputs(inputs, long_reads=long_reads)
         cached_dbs: list[Databases] = []
@@ -721,23 +756,25 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             t0 = time.perf_counter()
             loaded, sieved = ing.ingest_single_or_bacz(
                 items[0],
-                get_bloom_and_k=lambda: (
-                    (d.bloom_filter(fpr=bloom_fpr), d.seed_k) if len((d := _get_dbs()).active_loci) > 0 else (None, 0)
+                get_bloom_and_seeder=lambda: (
+                    (d.bloom_filter(fpr=bloom_fpr), d.seeder)
+                    if len((d := _get_dbs()).active_loci) > 0
+                    else (None, None)
                 ),
             )
             if isinstance(loaded, LocusAssemblies):
-                self._emit_stage(on_stage, "assemble", t0, **self._asm_metrics(loaded))
+                self._emit_step(on_step, "assemble", t0, **self._asm_metrics(loaded))
                 return loaded
             if isinstance(loaded, LocusCalls):
                 asm = self.assembler(loaded)
-                self._emit_stage(on_stage, "assemble", t0, **self._asm_metrics(asm))
+                self._emit_step(on_step, "assemble", t0, **self._asm_metrics(asm))
                 return asm
             if isinstance(loaded, ScreenHits):
                 calls = self.typer.type_screened(loaded, _get_dbs(), sample=sample)
-                self._emit_stage(on_stage, "type", t0, calls=len(calls), recruited=len(calls.recruited_reads))
+                self._emit_step(on_step, "type", t0, calls=len(calls), recruited=len(calls.recruited_reads))
                 t_a = time.perf_counter()
                 asm = self.assembler(calls)
-                self._emit_stage(on_stage, "assemble", t_a, **self._asm_metrics(asm))
+                self._emit_step(on_step, "assemble", t_a, **self._asm_metrics(asm))
                 return asm
             if isinstance(loaded, Reads):
                 eff_dbs = _get_dbs()
@@ -746,7 +783,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 hits = self.screener(prepared, eff_dbs, sample=eff_sample)
                 calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
                 asm = self.assembler(calls)
-                self._emit_stage(on_stage, "assemble", t0, **self._asm_metrics(asm))
+                self._emit_step(on_step, "assemble", t0, **self._asm_metrics(asm))
                 return asm
             assert sieved is not None
             eff_dbs = _get_dbs()
@@ -754,7 +791,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             hits = self.screener(sieved, eff_dbs, sample=eff_sample)
             calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
             asm = self.assembler(calls)
-            self._emit_stage(on_stage, "assemble", t0, **self._asm_metrics(asm))
+            self._emit_step(on_step, "assemble", t0, **self._asm_metrics(asm))
             return asm
 
         calls = self.run_type(
@@ -765,9 +802,9 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             batch_size=batch_size,
             interleaved=interleaved,
             bloom_fpr=bloom_fpr,
-            on_stage=on_stage,
+            on_step=on_step,
         )
         t_a = time.perf_counter()
         asm = self.assembler(calls)
-        self._emit_stage(on_stage, "assemble", t_a, **self._asm_metrics(asm))
+        self._emit_step(on_step, "assemble", t_a, **self._asm_metrics(asm))
         return asm
