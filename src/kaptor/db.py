@@ -10,7 +10,7 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import field
 from pathlib import Path
 from typing import Any, ClassVar, Never, final
@@ -21,12 +21,13 @@ from baclib.hashing import BloomFilter, KeyedBase
 from baclib.interval import Intervals
 from baclib.io.genbank import GenBankReader
 from baclib.io.store import BatchStore
+from baclib.pipeline import Tool
 from baclib.seq.alphabet import GeneticCode
 from baclib.seq.genome import AnnotatedSeqs
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import ColoredSeeds, MinimizerSeeder, Seed, SeedColorer, Seeds
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
-from baclib.struct import Column, RaggedBatch, Struct, View
+from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
 
 
@@ -460,11 +461,12 @@ class Databases(RaggedBatch[Database], KeyedBase):
         return self[items]
 
 
-class DatabaseCompiler(Struct):
-    r"""Compile Kaptive [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) and [TOML](https://toml.io/) sources into a single-database [`Databases`][kaptor.db.Databases] batch.
+class DatabaseCompiler(Tool[AnnotatedSeqs, Databases]):
+    r"""Compile annotated locus records into a single-database [`Databases`][kaptor.db.Databases] batch.
 
-    Parses records in [Rust](https://www.rust-lang.org/) via `GenBankReader`, extracts primary locus
-    records, skips `Extra genes:` cassettes, translates CDS features under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+    Extracts primary [Kaptive](https://github.com/klebgenomics/Kaptive) locus records from
+    [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs], skips `Extra genes:` cassettes, translates
+    CDS features under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
     Table 11, and pre-computes canonical `NtHash2.DNA` minimizer seeds.
 
     Attributes:
@@ -472,8 +474,16 @@ class DatabaseCompiler(Struct):
         w: Canonical minimizer window length.
     """
 
+    streamable: ClassVar[bool] = False
     _REQUIRED_KEYS: ClassVar[tuple[str, ...]] = tuple(
         "name keyword genbank organism taxon antigen pathway version id_threshold doi owner repo branch contact".split()
+    )
+    _DEFAULT_META: ClassVar[dict[str, Any]] = dict(
+        zip(
+            _REQUIRED_KEYS,
+            ("Custom locus database", "custom", "", "", 0, "", "", "0.0.0", 80.0, [], "", "", "", []),
+            strict=True,
+        )
     )
     _LOCUS_RE: ClassVar[re.Pattern[str]] = re.compile(r"locus:\s?(.*)$")
     _TYPE_RE: ClassVar[re.Pattern[str]] = re.compile(r"type:\s?(.*)$")
@@ -481,6 +491,12 @@ class DatabaseCompiler(Struct):
 
     k: int = Databases.DEFAULT_K
     w: int = Databases.DEFAULT_W
+
+    def __post_init__(self) -> None:
+        if self.k < 1:
+            raise ValueError(f"k must be >= 1, got {self.k}.")
+        if self.w < 1:
+            raise ValueError(f"w must be >= 1, got {self.w}.")
 
     @staticmethod
     def _validate_meta(raw_meta: dict[str, Any]) -> dict[str, Any]:
@@ -496,26 +512,44 @@ class DatabaseCompiler(Struct):
             raise DatabaseError(f"Invalid numeric metadata value: {exc}") from exc
         return raw_meta
 
-    def __call__(self, inputs: tuple[bytes, bytes], /) -> Databases:
-        r"""Compile raw `(gbk_bytes, toml_bytes)` into an immutable 1-database [`Databases`][kaptor.db.Databases]."""
-        gbk_bytes, toml_bytes = inputs
-        try:
-            raw_meta = self._validate_meta(tomllib.loads(toml_bytes.decode("utf-8")))
-        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-            raise DatabaseError(f"Failed to parse database TOML metadata: {exc}") from exc
+    @classmethod
+    def _resolve_meta(cls, meta: Mapping[str, Any] | bytes | str | Path | None) -> dict[str, Any]:
+        if meta is None:
+            return dict(cls._DEFAULT_META)
+        if isinstance(meta, Mapping):
+            return cls._validate_meta(dict(meta))
+        if isinstance(meta, Path):
+            if not meta.is_file():
+                raise DatabaseError(f"Missing companion TOML metadata file: {meta}")
+            meta = meta.read_bytes()
+        if isinstance(meta, (bytes, str)):
+            try:
+                raw = tomllib.loads(meta.decode("utf-8") if isinstance(meta, bytes) else meta)
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                raise DatabaseError(f"Failed to parse database TOML metadata: {exc}") from exc
+            return cls._validate_meta(raw)
+        raise TypeError(f"Unsupported database metadata input: {type(meta).__name__}")
 
-        ann = GenBankReader.parse_bytes(gbk_bytes, uppercase=True)
+    def __call__(
+        self,
+        records: AnnotatedSeqs,
+        /,
+        *,
+        meta: Mapping[str, Any] | bytes | str | Path | None = None,
+    ) -> Databases:
+        r"""Compile `records` (with optional TOML or mapping `meta`) into a 1-database [`Databases`][kaptor.db.Databases]."""
+        raw_meta = self._resolve_meta(meta)
         locus_ids: list[bytes] = []
         locus_seq_bytes: list[bytes] = []
         serotypes: list[bytes] = []
         gene_counts: list[int] = []
         interval_parts: list[Intervals] = []
-        gene_seq_parts: list[Seqs[Any]] = []
+        gene_ids: list[bytes] = []
         cluster_parts: list[Types.BytesArray] = []
         product_parts: list[Types.BytesArray] = []
         pos_parts: list[Types.UInt16Array] = []
 
-        for rec in ann:
+        for rec in records:
             notes = [
                 n.decode("utf-8", errors="replace")
                 for sf in rec.features.filter_by_key(FeatureKey.SOURCE)
@@ -543,27 +577,19 @@ class DatabaseCompiler(Struct):
             )
             clusters = cds.qualifier_values(b"gene", default=b"")
             products = cds.qualifier_values(b"product", default=b"")
-            gene_ids = np.array(
-                [
-                    (
-                        f"{locus_name}_{i + 1:02d}_{cls_b.decode('utf-8')}"
-                        if (cls_b := bytes(clusters[i]))
-                        else f"{locus_name}_{i + 1:02d}"
-                    ).encode("utf-8")
-                    for i in range(n_cds)
-                ],
-                dtype="S",
-            )
-            ivs = cds.intervals
-            rec_genes = rec.seq.to_batch().extract(
-                np.zeros(n_cds, dtype=np.int32), ivs.starts, ivs.ends, ivs.strands, new_ids=gene_ids
+            gene_ids.extend(
+                (
+                    f"{locus_name}_{i + 1:02d}_{cls_b.decode('utf-8')}"
+                    if (cls_b := bytes(clusters[i]))
+                    else f"{locus_name}_{i + 1:02d}"
+                ).encode("utf-8")
+                for i in range(n_cds)
             )
             locus_ids.append(locus_name.encode("utf-8"))
-            locus_seq_bytes.append(bytes(rec.seq.seq))
+            locus_seq_bytes.append(bytes(rec.seq.seq).upper())
             serotypes.append(resolved_type)
             gene_counts.append(n_cds)
-            interval_parts.append(ivs)
-            gene_seq_parts.append(rec_genes)
+            interval_parts.append(cds.intervals)
             cluster_parts.append(clusters)
             product_parts.append(products)
             pos_parts.append(np.arange(1, n_cds + 1, dtype=np.uint16))
@@ -572,14 +598,18 @@ class DatabaseCompiler(Struct):
             locus_seqs = Seqs.from_parts(locus_ids, locus_seq_bytes, uppercase=True)
             serotypes_arr = np.array(serotypes, dtype="S")
             serotypes_arr = serotypes_arr.astype("|S1") if serotypes_arr.dtype.itemsize == 0 else serotypes_arr
-            all_genes = Seqs.concat(gene_seq_parts)
-            all_translations = all_genes.translate(code=GeneticCode.BACTERIAL, to_stop=True)
             counts_arr = np.array(gene_counts, dtype=np.int32)
+            all_intervals = Intervals.concat(interval_parts)
+            locus_indices = np.repeat(np.arange(len(locus_ids), dtype=np.int32), counts_arr)
+            all_genes = locus_seqs.extract(
+                locus_indices, all_intervals.starts, all_intervals.ends, all_intervals.strands, new_ids=gene_ids
+            )
+            all_translations = all_genes.translate(code=GeneticCode.BACTERIAL, to_stop=True)
             loci = Loci(
                 seqs=locus_seqs,
                 serotypes=serotypes_arr,
                 seeds=MinimizerSeeder(k=self.k, w=self.w, canonical=True, hasher=NtHash2.DNA)(locus_seqs),
-                gene_intervals=Intervals.concat(interval_parts),
+                gene_intervals=all_intervals,
                 genes=all_genes,
                 translations=all_translations,
                 ref_prot_lengths=np.maximum(all_translations.lengths, 1).astype(np.float32),
@@ -627,10 +657,8 @@ class DatabaseCompiler(Struct):
         gbk = Path(gbk_path)
         if not gbk.is_file():
             raise FileNotFoundError(gbk)
-        meta_path = gbk.with_suffix(".toml") if toml_path is None else Path(toml_path)
-        if not meta_path.is_file():
-            raise DatabaseError(f"Missing companion TOML metadata file alongside GenBank file: {meta_path}")
-        return cls(k=k, w=w)((gbk.read_bytes(), meta_path.read_bytes()))
+        raw_meta = cls._resolve_meta(gbk.with_suffix(".toml") if toml_path is None else Path(toml_path))
+        return cls(k=k, w=w)(GenBankReader.parse_bytes(gbk.read_bytes(), uppercase=True), meta=raw_meta)
 
 
 @final
@@ -790,16 +818,15 @@ class DatabaseManager:
         branch: str = "main",
         local_versions: dict[str, str] | None = None,
         force: bool = False,
-    ) -> tuple[bytes, bytes] | None:
+    ) -> tuple[AnnotatedSeqs, dict[str, Any]] | None:
         base = f"{owner}/{repo}/{branch}"
-        toml_bytes = client.get_bytes(f"{base}/{db_name}.toml")
-        raw_meta = DatabaseCompiler._validate_meta(tomllib.loads(toml_bytes.decode("utf-8")))
+        raw_meta = DatabaseCompiler._resolve_meta(client.get_bytes(f"{base}/{db_name}.toml"))
         kwd = str(raw_meta["keyword"])
         if not force and local_versions and (cur_ver := local_versions.get(kwd)) is not None:
             if cls._parse_version(cur_ver) >= cls._parse_version(str(raw_meta["version"])):
                 return None
-        gbk_bytes = client.get_bytes(f"{base}/{db_name}.gbk")
-        return gbk_bytes, toml_bytes
+        records = GenBankReader.parse_bytes(client.get_bytes(f"{base}/{db_name}.gbk"), uppercase=True)
+        return records, raw_meta
 
     @classmethod
     def _fetch_and_upsert(
@@ -824,7 +851,7 @@ class DatabaseManager:
         finally:
             if owned:
                 http.close()
-        compiled = [compiler(pair) for pair in fetched if pair is not None]
+        compiled = [compiler(pair[0], meta=pair[1]) for pair in fetched if pair is not None]
         if not compiled:
             return Databases.empty()
         merged = compiled[0] if len(compiled) == 1 else Databases.concat(compiled)

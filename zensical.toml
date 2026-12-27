@@ -64,7 +64,7 @@ features = [
 ]
 
 [project.theme.icon]
-logo = "lucide/package"
+logo = "lucide/chart-radar"
 repo = "fontawesome/brands/github"
 
 [project.theme.font]

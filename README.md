@@ -1,6 +1,6 @@
 <div align="center">
   <img alt="kaptor" src="docs/assets/logo.svg" width="557" height="150">
-  <p><b>Read-based in silico serotyping</b></p>
+  <p><b>Read-based <em>in silico</em> serotyping</b></p>
   <p>
     <a href="https://github.com/tomdstanton/kaptor/actions/workflows/ci.yml"><img
     src="https://img.shields.io/github/actions/workflow/status/tomdstanton/kaptor/ci.yml?label=CI" alt="CI"></a>

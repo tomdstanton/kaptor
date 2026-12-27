@@ -32,7 +32,7 @@ flowchart LR
 
 ## Multi-Scheme Columnar Databases (`Databases` and `Loci`)
 
-Reference schemes are compiled from [Kaptive](https://github.com/klebgenomics/Kaptive) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) and [TOML](https://toml.io/) files by [`DatabaseCompiler`][kaptor.db.DatabaseCompiler] using baclib's Rust `GenBankReader`. Primary locus records are translated under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/) Table 11 (`GeneticCode.BACTERIAL`) and pre-indexed with canonical `NtHash2.DNA` minimizers into a ragged [`Loci`][kaptor.db.Loci] batch.
+Reference schemes are compiled from [Kaptive](https://github.com/klebgenomics/Kaptive) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) and [TOML](https://toml.io/) files by [`DatabaseCompiler`][kaptor.db.DatabaseCompiler] (`Tool[AnnotatedSeqs, Databases]`) using baclib's Rust `GenBankReader`. Primary locus records are translated under [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/) Table 11 (`GeneticCode.BACTERIAL`) and pre-indexed with canonical `NtHash2.DNA` minimizers into a ragged [`Loci`][kaptor.db.Loci] batch.
 
 [`Databases`][kaptor.db.Databases] packs one or more schemes into a keyed `RaggedBatch` indexed by scheme keyword (`KeyedBase`, `_key_field = "keywords"`). [`DatabaseManager`][kaptor.db.DatabaseManager] persists every installed scheme into a single [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) archive at `~/.kaptor/databases.bacz` using `BatchStore(..., row_group_size=1)`:
 

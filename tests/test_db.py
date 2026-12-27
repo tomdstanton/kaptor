@@ -7,6 +7,9 @@ from typing import Any
 import numpy as np
 import pytest
 from baclib.client.base import Client
+from baclib.io.genbank import GenBankReader
+from baclib.pipeline import Tool
+from baclib.seq.genome import AnnotatedSeqs
 
 from kaptor.db import DatabaseCompiler, DatabaseError, DatabaseManager, Databases, StaleDatabaseError
 from tests.conftest import format_gbk_record, write_gbk_toml
@@ -45,6 +48,37 @@ def test_database_compiler_skips_extra_and_formats_unknown(sim_panel: dict[str, 
 
     ann = ak[0].loci.to_annotated_seqs()
     assert len(ann) == 3 and len(ann.features) == 12
+
+
+def test_database_compiler_tool_contract(sim_panel: dict[str, Any]) -> None:
+    """Verify `DatabaseCompiler` implements `Tool[AnnotatedSeqs, Databases]` directly."""
+    compiler = DatabaseCompiler()
+    assert isinstance(compiler, Tool)
+    assert compiler.in_type is AnnotatedSeqs
+    assert compiler.out_type is Databases
+    assert compiler.is_streamable is False
+
+    gbk_path: Path = sim_panel["paths"]["sim_a_k"]
+    toml_path = gbk_path.with_suffix(".toml")
+    ann_lower = GenBankReader.parse_bytes(gbk_path.read_bytes(), uppercase=False)
+
+    compiled_default = compiler(ann_lower)
+    assert len(compiled_default) == 1
+    assert bytes(compiled_default[0].keyword) == b"custom"
+    assert float(compiled_default[0].id_threshold) == 80.0
+    assert compiled_default[0].loci.seqs.seqs.tobytes().isupper()
+    assert compiled_default[0].loci.genes.seqs.tobytes().isupper()
+
+    compiled_path = compiler(ann_lower, meta=toml_path)
+    compiled_bytes = compiler(ann_lower, meta=toml_path.read_bytes())
+    assert bytes(compiled_path[0].keyword) == b"sim_a_k"
+    assert bytes(compiled_bytes[0].keyword) == b"sim_a_k"
+    assert compiled_path[0].loci.seqs.ids.tolist() == [b"KL1", b"KL2", b"KL_1_2"]
+
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        DatabaseCompiler(k=0)
+    with pytest.raises(ValueError, match="w must be >= 1"):
+        DatabaseCompiler(w=0)
 
 
 def test_database_compiler_validation_errors(tmp_path: Path) -> None:
