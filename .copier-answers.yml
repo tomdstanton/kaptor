@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
-_commit: v0.1.0
+_commit: v0.2.0
 _src_path: /Users/tsta0015/Programming/python-template
 author_email: tomdstanton@gmail.com
 author_name: Tom Stanton
@@ -14,3 +14,4 @@ package_name: kaptor
 project_name: kaptor
 repo_name: kaptor
 use_baclib: true
+use_rust: false

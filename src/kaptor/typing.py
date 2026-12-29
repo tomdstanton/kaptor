@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal, Never, final
 
 import numpy as np
 from baclib.interval import Intervals
-from baclib.math.decomposition import DirichletModel
+from baclib.math.decomposition import Deconvolver
 from baclib.pipeline import Pipeline
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.align.pairwise import PairwiseAligner
@@ -23,7 +23,7 @@ from baclib.seq.variants import Variants
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
-from kaptor.db import Databases, Loci
+from kaptor.db.models import Databases, Loci
 from kaptor.screen import ReadScreener, ScreenHits
 
 
@@ -336,9 +336,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         screener: [`ReadScreener`][kaptor.screen.ReadScreener] that shortlists candidate loci.
         mapper: Paired and long-read `ReadMapper` used to align reads to candidates.
         protein_aligner: `PairwiseAligner` comparing translated genes to reference proteins.
-        solver: Proportion estimation backend (`"em"` or `"vb"`).
-        bic_prune: Whether to prune spurious mosaic candidates via model selection.
-        min_weight: Minimum local abundance weight kept during mixture pruning.
+        deconvolver: `Deconvolver` estimating exposure-normalized locus abundances and pruning spurious mosaics.
         min_depth: Minimum depth required to count a coding position as covered.
         min_gene_breadth: Minimum fraction of a gene covered to mark it present.
         min_completeness: Minimum fraction of expected genes required for a `Typeable` call.
@@ -359,7 +357,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
 
         ```python
         from baclib.io.auto import BioIO
-        from kaptor.db import DatabaseManager
+        from kaptor.db.manager import DatabaseManager
         from kaptor.screen import ScreenHits
         from kaptor.typing import LocusTyper
 
@@ -388,9 +386,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         split_reads=True,
     )
     protein_aligner: PairwiseAligner = PairwiseAligner(emit_cigar=True)
-    solver: DirichletModel.Solver = "em"
-    bic_prune: bool = True
-    min_weight: float = 0.01
+    deconvolver: Deconvolver = Deconvolver(solver="em", min_weight=0.01, bic_prune=True)
     min_depth: float = 1.0
     min_gene_breadth: float = 0.5
     min_completeness: float = 0.5
@@ -639,10 +635,8 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
 
         reweighted, deconv = raw_mappings.deconvolve(
             n_cand,
+            self.deconvolver,
             target_lengths=cand_loci.seqs.lengths,
-            solver=self.solver,
-            min_weight=self.min_weight,
-            bic_prune=self.bic_prune,
         )
         active_local = np.flatnonzero(deconv.rates > 0.0).astype(np.int32)
         if len(active_local) == 0:
@@ -658,12 +652,12 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
             cand_loci.gene_intervals,
             target_indices=gene_locus_local,
             min_depth=self.min_depth,
-            use_weights=True,
+            weighted=True,
         )
         locus_cov = active_mappings.interval_coverage(
             cand_loci.seqs,
             min_depth=self.min_depth,
-            use_weights=True,
+            weighted=True,
         )
         breakpoints = active_mappings.breakpoints(cand_loci.seqs)
         gene_pidents, gene_retained, gene_lof = self._compute_protein_metrics(

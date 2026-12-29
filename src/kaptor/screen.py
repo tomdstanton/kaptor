@@ -1,6 +1,6 @@
 r"""Fast candidate-locus screening from sequencing reads ([`ScreenHits`][kaptor.screen.ScreenHits] and [`ReadScreener`][kaptor.screen.ReadScreener]).
 
-Matches read seeds against every active reference locus in [`Databases`][kaptor.db.Databases],
+Matches read seeds against every active reference locus in [`Databases`][kaptor.db.models.Databases],
 shortlists likely candidate loci across all active databases, and bundles the retained reads inside
 `.bacz`-streamable [`ScreenHits`][kaptor.screen.ScreenHits] for downstream typing.
 """
@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 import numpy as np
 from baclib.coloring import EquivalenceClasses
 from baclib.hashing import UInt64Index
-from baclib.math.decomposition import DirichletModel
+from baclib.math.decomposition import Deconvolver
 from baclib.pipeline import Pipeline
 from baclib.seq.kmers.seeds import Pseudoaligner, Seeds
 from baclib.seq.reads.error import ErrorModel
@@ -20,7 +20,7 @@ from baclib.seq.reads.models import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
-from kaptor.db import Databases, Loci
+from kaptor.db.models import Databases, Loci
 
 
 class ScreenHit(View["ScreenHits"]):
@@ -124,7 +124,7 @@ class ScreenHits(Batch[ScreenHit]):
 class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
     r"""Fast seed-based candidate-locus screener across all active databases.
 
-    Matches read seeds against every reference locus in [`Databases`][kaptor.db.Databases],
+    Matches read seeds against every reference locus in [`Databases`][kaptor.db.models.Databases],
     shortlists active candidates across single-isolate or mixed samples, and prunes off-target
     long reads that lack candidate seed matches before locus typing.
 
@@ -151,7 +151,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         ```python
         from baclib.io.auto import BioIO
         from baclib.seq.reads.models import Reads
-        from kaptor.db import DatabaseManager
+        from kaptor.db.manager import DatabaseManager
         from kaptor.screen import ReadScreener
 
         dbs = DatabaseManager.resolve()
@@ -166,7 +166,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
     _LONG_SEED_DIVERGENCE: ClassVar[float] = 0.09
 
     pseudoaligner: Pseudoaligner = Pseudoaligner(min_fraction=0.5, min_hits=2, pair_mode="intersect")
-    solver: DirichletModel.Solver = "em"
+    deconvolver: Deconvolver = Deconvolver(solver="em", bic_prune=False)
     min_rate: float = 1e-4
     min_proportion: float = 1e-3
     min_assigned_reads: float = 2.0
@@ -243,11 +243,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
             return ScreenHits(reads=reads, query_meta=q_meta)
 
         exposures = np.maximum(act_loci.seeds.lengths.astype(np.float64), 1.0)
-        deconv = ec.deconvolve(
-            col_weights=exposures,
-            solver=self.solver,
-            bic_prune=False,
-        )
+        deconv = ec.deconvolve(self.deconvolver, exposures=exposures)
 
         raw_support = np.zeros(n_loci, dtype=np.float64)
         if ec.total_elements > 0:

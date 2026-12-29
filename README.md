@@ -88,12 +88,12 @@ kaptor type short_R1.fastq.gz short_R2.fastq.gz --long nanopore.fastq.gz -o call
 kaptor type reads_R1.fastq.gz reads_R2.fastq.gz -d kpsc_k -d kpsc_o -o calls.bacz --json
 ```
 
-### Export results to a table (TSV / CSV)
+### Export results to a table (TSV)
 
-Convert any saved `.bacz` file (or an entire folder of sample `.bacz` files) into a clean [TSV](https://en.wikipedia.org/wiki/Tab-separated_values) or [CSV](https://en.wikipedia.org/wiki/Comma-separated_values) table with `kaptor tsv`:
+Convert any saved `.bacz` file (or an entire folder of sample `.bacz` files) into a clean [TSV](https://en.wikipedia.org/wiki/Tab-separated_values) table with `kaptor tsv`:
 
 ```bash
-# Export one sample to TSV (or pass a .csv / .tsv.gz / .tsv.zst output path)
+# Export one sample to TSV (plain or compressed .tsv.gz / .tsv.zst)
 kaptor tsv calls.bacz -o calls.tsv
 
 # Combine many samples into one cohort table with a single header
@@ -140,7 +140,7 @@ BioIO.write("loci.gfa", assemblies, fmt="gfa")
 To run typing and assembly directly from Python without calling the CLI first:
 
 ```python
-from kaptor.db import DatabaseManager
+from kaptor.db.manager import DatabaseManager
 from kaptor.pipeline import KaptorPipeline
 
 pipe = KaptorPipeline(dbs=DatabaseManager.resolve())
@@ -153,7 +153,7 @@ assemblies = pipe.assembler(calls)
 - `kaptor db`: download, update, list, inspect, or remove reference databases in `~/.kaptor/databases.bacz`.
 - `kaptor type`: type loci directly from FASTQ reads (short, long, or hybrid) and estimate each locus's depth and proportion in mixed samples.
 - `kaptor assemble`: assemble the reads that matched each called locus into `.bacz` locus assemblies.
-- `kaptor tsv`: export one or more `.bacz` files (`calls`, `screen`, `assemblies`, or `databases`) into a clean TSV or CSV table.
+- `kaptor tsv`: export one or more `.bacz` files (`calls`, `screen`, `assemblies`, or `databases`) into a clean TSV table.
 - `kaptor screen`: fast pre-filter to check which reference loci appear in a read set before running full typing.
 - `kaptor info`: show installed kaptor version and package details.
 
@@ -176,6 +176,6 @@ kaptor uses Kaptive's curated reference databases as its starting point, with a 
 
 - **Reads instead of genome assemblies:** Kaptive takes one pre-assembled FASTA genome and checks one database at a time. kaptor works straight from raw short, long, or hybrid reads across all installed databases at once, reporting sequencing depth and relative proportions when more than one serotype is present.
 - **Built-in database manager:** `kaptor db add` downloads and updates all official Kaptive [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) databases in a single local file (`~/.kaptor/databases.bacz`), rather than creating separate Python [pickle](https://docs.python.org/3/library/pickle.html) cache files per database.
-- **Current alpha limitations:** kaptor writes `.bacz` result files, TSV/CSV tables (`kaptor tsv`), and `--json` terminal summaries on the command line, with FASTA and GFA export through Python. PHA4GE summary tables and extra-gene phenotype rules are planned for a future release.
+- **Current alpha limitations:** kaptor writes `.bacz` result files, TSV tables (`kaptor tsv`), and `--json` terminal summaries on the command line, with FASTA and GFA export through Python. PHA4GE summary tables and extra-gene phenotype rules are planned for a future release.
 
 See the [online documentation](https://tomdstanton.github.io/kaptor/) for full CLI options, benchmarks, and technical details on how the algorithms work.

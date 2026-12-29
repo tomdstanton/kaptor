@@ -11,7 +11,7 @@ from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.models import Reads
 from baclib.seq.reads.simulate import ReadSimulator
 
-from kaptor.db import Databases
+from kaptor.db.models import Databases
 from kaptor.pipeline import KaptorPipeline
 from kaptor.screen import ReadScreener, ScreenHits
 from tests.conftest import make_dna, simulate_paired_reads

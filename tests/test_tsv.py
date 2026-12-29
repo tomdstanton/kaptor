@@ -11,10 +11,11 @@ from baclib.io.auto import BioIO
 from baclib.io.fastq import FastqWriter
 from baclib.io.tsv import TsvWriter
 from baclib.seq.reads.models import Reads
+from clio.color import Colors
 
 from kaptor.assemble import LocusAssembler, LocusAssemblies
 from kaptor.cli import App
-from kaptor.db import Databases
+from kaptor.db.models import Databases
 from kaptor.pipeline import KaptorPipeline
 from kaptor.screen import ScreenHit
 from kaptor.tsv import (
@@ -186,8 +187,8 @@ def test_screen_databases_and_assemblies_tsv_writers(sim_panel: dict[str, Any]) 
     assert empty_asm == ["\t".join(LocusAssembliesTsvWriter.TABLES["loci"])]
 
 
-def test_kaptor_tsv_multi_archive_csv_errors_and_generic_fallback(tmp_path: Path) -> None:
-    """Verify cohort concatenation under one header, mixed-type rejection, `.csv` auto-sep, and generic `Batch`."""
+def test_kaptor_tsv_multi_archive_gz_errors_and_generic_fallback(tmp_path: Path) -> None:
+    """Verify cohort concatenation under one header, mixed-type rejection, `.tsv.gz` output, and generic `Batch`."""
     c1 = LocusCall(b"S1", b"sim_a_k", b"KL1", type_name=b"K1", depth=30.0).to_batch()
     c2 = LocusCall(b"S2", b"sim_a_k", b"KL2", type_name=b"K2", depth=15.0).to_batch()
     p1, p2 = tmp_path / "s1.bacz", tmp_path / "s2.bacz"
@@ -203,10 +204,10 @@ def test_kaptor_tsv_multi_archive_csv_errors_and_generic_fallback(tmp_path: Path
         "S2\tsim_a_k\tKL2\t15.0",
     ]
 
-    csv_gz = tmp_path / "cohort.csv.gz"
-    KaptorTsv.export([p1, p2], csv_gz, columns=["sample", "locus"])
-    with gzip.open(csv_gz, "rt", encoding="utf-8") as fh:
-        assert fh.read().splitlines() == ["sample,locus", "S1,KL1", "S2,KL2"]
+    tsv_gz = tmp_path / "cohort.tsv.gz"
+    KaptorTsv.export([p1, p2], tsv_gz, columns=["sample", "locus"])
+    with gzip.open(tsv_gz, "rt", encoding="utf-8") as fh:
+        assert fh.read().splitlines() == ["sample\tlocus", "S1\tKL1", "S2\tKL2"]
 
     bad_mix = tmp_path / "hits.bacz"
     BioIO.write(bad_mix, ScreenHit(b"S1", b"sim_a_k", b"KL1").to_batch(), fmt="bacz")
@@ -227,7 +228,7 @@ def test_kaptor_tsv_multi_archive_csv_errors_and_generic_fallback(tmp_path: Path
 def test_cli_tsv_pipe_and_multi_file_cohort(
     sim_panel: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Exercise `kaptor tsv` CLI on multi-file cohorts, `--sep`, `--no-header`, and `stdin -> stdout` piping."""
+    """Exercise `kaptor tsv` CLI on multi-file cohorts, `--no-header`, and `stdin -> stdout` piping."""
     store = tmp_path / "databases.bacz"
     BioIO.write(store, sim_panel["dbs"], fmt="bacz")
 
@@ -236,10 +237,10 @@ def test_cli_tsv_pipe_and_multi_file_cohort(
     FastqWriter.to_paired_files(reads, fq1, fq2)
 
     calls_bacz = tmp_path / "iso1_calls.bacz"
-    App.CLI.run(["type", str(fq1), str(fq2), "--store", str(store), "-o", str(calls_bacz)])
+    App.CLI(["type", str(fq1), str(fq2), "--store", str(store), "-o", str(calls_bacz)])
 
     out_tsv = tmp_path / "iso1.tsv"
-    App.CLI.run(["tsv", str(calls_bacz), "-o", str(out_tsv), "-c", "sample,db,locus,type", "--json"])
+    App.CLI(["tsv", str(calls_bacz), "-o", str(out_tsv), "-c", "sample,db,locus,type", "--json"])
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["result"]["batch_type"] == "LocusCalls"
@@ -248,9 +249,9 @@ def test_cli_tsv_pipe_and_multi_file_cohort(
     assert rows[0] == "sample\tdb\tlocus\ttype"
     assert any("sim_a_k\tKL1\tK1" in row for row in rows[1:])
 
-    # Pipe binary `.bacz` from stdin directly into `kaptor tsv --no-header --sep ";"`
+    # Pipe binary `.bacz` from stdin directly into `kaptor tsv --no-header`
     raw_bacz = calls_bacz.read_bytes()
-    out_semi = tmp_path / "piped.txt"
+    out_piped = tmp_path / "piped.tsv"
 
     class _FakeStdin:
         def __init__(self, data: bytes) -> None:
@@ -260,11 +261,35 @@ def test_cli_tsv_pipe_and_multi_file_cohort(
             return False
 
     monkeypatch.setattr("sys.stdin", _FakeStdin(raw_bacz))
-    App.CLI.run(["tsv", "-", "-o", str(out_semi), "--no-header", "--sep", ";", "-c", "db,locus"])
-    semi_lines = out_semi.read_text(encoding="utf-8").splitlines()
-    assert len(semi_lines) >= 1 and "sim_a_k;KL1" in semi_lines
+    App.CLI(["tsv", "-", "-o", str(out_piped), "--no-header", "-c", "db,locus"])
+    piped_lines = out_piped.read_text(encoding="utf-8").splitlines()
+    assert len(piped_lines) >= 1 and "sim_a_k\tKL1" in piped_lines
 
     # Export `databases.bacz` via `-t loci`
     db_loci_tsv = tmp_path / "db_loci.tsv"
-    App.CLI.run(["tsv", str(store), "-t", "loci", "-o", str(db_loci_tsv)])
+    App.CLI(["tsv", str(store), "-t", "loci", "-o", str(db_loci_tsv)])
     assert db_loci_tsv.read_text(encoding="utf-8").splitlines()[0] == "db\tlocus\ttype\tlength_bp\tn_genes\tn_seeds\tgc"
+
+    # Interactive TTY stderr renders transient progress bar for multi-archive cohort export, not 1-file export
+    class _TtyErr:
+        def __init__(self) -> None:
+            self.buffer = io.BytesIO()
+
+        def isatty(self) -> bool:
+            return True
+
+        def flush(self) -> None:
+            self.buffer.flush()
+
+    monkeypatch.delenv("CLIO_AGENT", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    err_multi, err_single = _TtyErr(), _TtyErr()
+    monkeypatch.setattr("sys.stderr", err_multi)
+    App.CLI(["tsv", str(calls_bacz), str(calls_bacz), "-o", str(tmp_path / "cohort.tsv")])
+    multi_err = Colors.strip_ansi(err_multi.buffer.getvalue().decode("utf-8"))
+    assert "2/2 files" in multi_err and "✔ Exported LocusCalls.calls" in multi_err
+
+    monkeypatch.setattr("sys.stderr", err_single)
+    App.CLI(["tsv", str(calls_bacz), "-o", str(tmp_path / "one.tsv")])
+    single_err = Colors.strip_ansi(err_single.buffer.getvalue().decode("utf-8"))
+    assert "files" not in single_err and "✔ Exported LocusCalls.calls" in single_err

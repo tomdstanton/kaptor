@@ -14,8 +14,9 @@ from baclib.seq.reads.models import ReadChemistry, Reads
 
 from kaptor.assemble import LocusAssemblies
 from kaptor.cli import App
-from kaptor.db import DatabaseManager
-from kaptor.pipeline import KaptorPipeline, ReadIngestor, StepEvent
+from kaptor.db.manager import DatabaseManager
+from kaptor.events import StepEvent
+from kaptor.pipeline import KaptorPipeline, ReadIngestor
 from kaptor.screen import ScreenHits
 from kaptor.typing import LocusCalls
 from tests.conftest import simulate_paired_reads
@@ -39,7 +40,7 @@ class _FakeBinaryStdStream:
 
 
 def _run_cli_json(capsys: pytest.CaptureFixture[str], argv: list[str]) -> dict[str, Any]:
-    App.main([*argv, "--json"])
+    App.CLI([*argv, "--json"])
     return json.loads(capsys.readouterr().out.strip())
 
 
@@ -56,7 +57,7 @@ def _run_piped(
     with monkeypatch.context() as mp:
         mp.setattr(sys, "stdin", fake_in)
         mp.setattr(sys, "stdout", fake_out)
-        App.main(argv)
+        App.CLI(argv)
     return fake_out.buffer.getvalue()
 
 
@@ -68,12 +69,14 @@ def test_cli_info_agent_flags_and_tty_guards(
     assert info["ok"] and info["result"]["name"] == "kaptor"
 
     with pytest.raises(SystemExit) as exc:
-        App.main(["type", "--schema"])
+        App.CLI(["type", "--schema"])
     assert exc.value.code == 0
-    assert json.loads(capsys.readouterr().out)["title"] == "type"
+    type_schema = json.loads(capsys.readouterr().out)
+    assert type_schema["title"] == "type"
+    assert {"solver", "prior", "min_weight", "bic_prune"} <= set(type_schema["properties"])
 
     with pytest.raises(SystemExit) as asm_exc:
-        App.main(["assemble", "--schema"])
+        App.CLI(["assemble", "--schema"])
     assert asm_exc.value.code == 0
     asm_props = json.loads(capsys.readouterr().out)["properties"]
     assert {"mode", "k", "min_count", "min_base_qual", "max_tip_len", "mdbg_k", "mdbg_seeder_k"} <= set(asm_props)
@@ -169,18 +172,33 @@ def test_pipeline_bacz_reads_and_sample_inference(sim_panel: dict[str, Any], tmp
 
     pipe = KaptorPipeline(dbs=sim_panel["dbs"])
     events: list[StepEvent] = []
-    calls = pipe.run_type(reads_bacz, on_step=events.append)
+    with StepEvent.listen(events.append):
+        calls = pipe.run_type(reads_bacz)
     assert [ev.step for ev in events] == ["screen", "type"]
+    assert events[0].to_dict()["step"] == "screen"
     assert len(calls) == 1 and calls[0].sample == b"sampleX" and calls[0].locus == b"KL1"
     asm = pipe.run_assemble(reads_bacz)
     assert len(asm) == 1 and asm[0].locus == b"KL1"
 
-    # Auto-stamp unpaired >=1,000 bp reads and keep long reads untouched during hybrid trimming
+    # Auto-stamp unpaired >=1,000 bp reads, infer HiFi vs ONT from quals, and preserve hybrid chemistry
     long_seq = sim_panel["seqs"]["sim_a_k:KL1"]
     untagged_long = Reads.from_seqs(Seqs.from_parts([b"lr1", b"lr2"], [long_seq, long_seq]))
     stamped = ReadIngestor.stamp_long_reads(untagged_long)
     assert bool(stamped.is_long_mask.all())
     assert stamped[0].info.chemistry is ReadChemistry.ONT
+    hifi_q = (b"~}" * (len(long_seq) // 2 + 1))[: len(long_seq)]
+    hifi_reads = Reads.from_parts([b"hifi1"], [long_seq], [hifi_q])
+    stamped_hifi = ReadIngestor.stamp_long_reads(hifi_reads)
+    assert stamped_hifi[0].info.chemistry is ReadChemistry.PACBIO_HIFI
+    hybrid_raw = Reads.concat(
+        [
+            Reads.from_parts([b"sr1"], [long_seq[:150]], [b"I" * 150]),
+            Reads.from_parts([b"lr_hifi"], [long_seq], [hifi_q], is_long=True),
+        ]
+    )
+    hybrid_stamped = ReadIngestor.stamp_long_reads(hybrid_raw)
+    assert hybrid_stamped[0].info.chemistry is ReadChemistry.ILLUMINA
+    assert hybrid_stamped[1].info.chemistry is ReadChemistry.PACBIO_HIFI
     hybrid = Reads.concat([reads[:4], stamped])
     trimmed = ReadIngestor().trim_reads(hybrid)
     assert int(trimmed.is_long_mask.sum()) == 2

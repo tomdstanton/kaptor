@@ -1,5 +1,6 @@
 """Tests for `Loci`, `Databases`, `DatabaseCompiler`, and single-archive `DatabaseManager`."""
 
+import warnings
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -8,10 +9,16 @@ import numpy as np
 import pytest
 from baclib.client.base import Client
 from baclib.io.genbank import GenBankReader
+from baclib.io.store import BatchStore
 from baclib.pipeline import Tool
 from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.models import Seqs
 
-from kaptor.db import DatabaseCompiler, DatabaseError, DatabaseManager, Databases, StaleDatabaseError
+import kaptor.db.manager as db_manager_mod
+from kaptor.db.compiler import DatabaseCompiler
+from kaptor.db.manager import DatabaseManager
+from kaptor.db.models import DatabaseError, Databases, StaleDatabaseError
+from kaptor.events import StepEvent
 from tests.conftest import format_gbk_record, write_gbk_toml
 
 
@@ -54,8 +61,8 @@ def test_database_compiler_tool_contract(sim_panel: dict[str, Any]) -> None:
     """Verify `DatabaseCompiler` implements `Tool[AnnotatedSeqs, Databases]` directly."""
     compiler = DatabaseCompiler()
     assert isinstance(compiler, Tool)
-    assert compiler.in_type is AnnotatedSeqs
-    assert compiler.out_type is Databases
+    assert compiler.input_type is AnnotatedSeqs
+    assert compiler.output_type is Databases
     assert compiler.is_streamable is False
 
     gbk_path: Path = sim_panel["paths"]["sim_a_k"]
@@ -187,10 +194,116 @@ def test_remote_add_specs_and_version_aware_update(sim_panel: dict[str, Any], tm
     assert updated.versions.tolist() == [b"1.1.0"]
 
 
-def test_stale_schema_version_raises(sim_panel: dict[str, Any], tmp_path: Path) -> None:
-    """Loading a `.bacz` archive stamped with an outdated schema version raises `StaleDatabaseError`."""
-    store = tmp_path / "stale.bacz"
-    stale_dbs = sim_panel["dbs"].replace(schema_meta=np.array([999, 21, 11], dtype=np.int32))
+def test_stale_header_detection_salvage_and_key_error(
+    sim_panel: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify header-level invalidation (`schema_meta`, `(k, w)`, column drift, corrupt bytes) and `status_table`."""
+    valid_store = tmp_path / "valid.bacz"
+    DatabaseManager._save_store(sim_panel["dbs"], store_path=valid_store)
+    with pytest.raises(KeyError):
+        DatabaseManager.load("missing_kw", store_path=valid_store)
+
+    stale_ver = tmp_path / "stale_ver.bacz"
+    DatabaseManager._save_store(
+        sim_panel["dbs"].replace(schema_meta=np.array([999, 21, 11], dtype=np.int32)), store_path=stale_ver
+    )
+    with pytest.raises(StaleDatabaseError, match="schema v999"):
+        DatabaseManager.load(store_path=stale_ver)
+    stale_rows = DatabaseManager.status_table(store_path=stale_ver, installed_only=True)
+    assert [r["keyword"] for r in stale_rows] == ["sim_a_k", "sim_a_o", "sim_b_k"]
+    assert all(r["status"] == "stale" for r in stale_rows)
+
+    custom_kw = tmp_path / "custom_kw.bacz"
+    custom_dbs = DatabaseCompiler.from_genbank(sim_panel["paths"]["sim_a_k"], k=19, w=9)
+    DatabaseManager._save_store(custom_dbs, store_path=custom_kw)
+    with pytest.raises(StaleDatabaseError, match="seed parameters"):
+        DatabaseManager.load(store_path=custom_kw)
+    explicit_loaded = DatabaseManager.resolve(custom_kw)
+    assert explicit_loaded.seed_k == 19 and explicit_loaded.seed_w == 9
+
+    wrong_type = tmp_path / "wrong_type.bacz"
+    with BatchStore.from_batch(wrong_type, Seqs.from_parts([b"s1"], [b"ACGT"]), compress=True):
+        pass
+    with pytest.raises(StaleDatabaseError, match="expected Databases"):
+        DatabaseManager.load(store_path=wrong_type)
+
+    monkeypatch.setattr(DatabaseManager, "_EXPECTED_SCHEMA", [("synthetic_drift", np.dtype(np.int32), ())])
+    with pytest.raises(StaleDatabaseError, match="column layout"):
+        DatabaseManager.load(store_path=valid_store)
+    assert all(
+        r["status"] == "stale" for r in DatabaseManager.status_table(store_path=valid_store, installed_only=True)
+    )
+    monkeypatch.undo()
+
+    corrupt = tmp_path / "corrupt.bacz"
+    corrupt.write_bytes(b"not-a-valid-bacz-archive")
+    with pytest.raises(StaleDatabaseError, match="unreadable"):
+        DatabaseManager.load(store_path=corrupt)
+    with pytest.raises(StaleDatabaseError, match="unreadable"):
+        DatabaseManager.status_table(store_path=corrupt)
+
+
+def test_stale_update_resolve_auto_rebuild_and_corrupt_force_add(
+    sim_panel: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify stale multi-DB `update`, `resolve` auto-rebuild (warning vs `StepEvent`), explicit `.bacz`, and `--force`."""
+    ak_gbk: Path = sim_panel["paths"]["sim_a_k"]
+    ao_gbk: Path = sim_panel["paths"]["sim_a_o"]
+    files = {
+        "org/repo/main/sim_a_k.gbk": ak_gbk.read_bytes(),
+        "org/repo/main/sim_a_k.toml": ak_gbk.with_suffix(".toml")
+        .read_bytes()
+        .replace(b'owner = "testorg"', b'owner = "org"')
+        .replace(b'repo = "synthetic-db"', b'repo = "repo"'),
+        "org/repo/main/sim_a_o.gbk": ao_gbk.read_bytes(),
+        "org/repo/main/sim_a_o.toml": ao_gbk.with_suffix(".toml")
+        .read_bytes()
+        .replace(b'owner = "testorg"', b'owner = "org"')
+        .replace(b'repo = "synthetic-db"', b'repo = "repo"'),
+    }
+    client = _MockClient(files)
+
+    store = tmp_path / "managed.bacz"
+    DatabaseManager.add_specs(["org/repo/sim_a_k@main", "org/repo/sim_a_o@main"], store_path=store, client=client)
+    valid_dbs = DatabaseManager.load(store_path=store)
+    stale_dbs = valid_dbs.replace(schema_meta=np.array([999, 21, 11], dtype=np.int32))
     DatabaseManager._save_store(stale_dbs, store_path=store)
+
+    # Stale update on a single keyword rebuilds all installed schemes even when remote versions match (1.0.0)
+    rebuilt = DatabaseManager.update("sim_a_k", store_path=store, client=client)
+    assert set(rebuilt.keywords.tolist()) == {b"sim_a_k", b"sim_a_o"}
+    assert DatabaseManager.load(store_path=store).schema_version == Databases.SCHEMA_VERSION
+
+    # Explicit stale .bacz file raises StaleDatabaseError and is never overwritten
+    explicit_stale = tmp_path / "explicit_stale.bacz"
+    DatabaseManager._save_store(stale_dbs, store_path=explicit_stale)
+    before_bytes = explicit_stale.read_bytes()
     with pytest.raises(StaleDatabaseError):
-        DatabaseManager.load(store_path=store)
+        DatabaseManager.resolve(explicit_stale)
+    assert explicit_stale.read_bytes() == before_bytes
+
+    # Managed resolve auto-rebuilds with UserWarning when no StepEvent listener is bound
+    monkeypatch.setattr(db_manager_mod, "Client", lambda _base: _MockClient(files))
+    DatabaseManager._save_store(stale_dbs, store_path=store)
+    with pytest.warns(UserWarning, match="outdated schema"):
+        resolved = DatabaseManager.resolve("sim_a_k", store_path=store)
+    assert resolved.keywords.tolist() == [b"sim_a_k"]
+    assert set(DatabaseManager.installed(store_path=store)) == {"sim_a_k", "sim_a_o"}
+
+    # With an active StepEvent listener, auto-rebuild emits a StepEvent and no UserWarning
+    DatabaseManager._save_store(stale_dbs, store_path=store)
+    events: list[StepEvent] = []
+    with warnings.catch_warnings(record=True) as caught, StepEvent.listen(events.append):
+        resolved_ev = DatabaseManager.resolve("sim_a_o", store_path=store)
+    assert resolved_ev.keywords.tolist() == [b"sim_a_o"]
+    assert not caught
+    assert any(ev.step == "db rebuild" and ev.metrics.get("databases") == 2 for ev in events)
+
+    # Corrupt store rejects non-force add_specs and recovers cleanly with force=True
+    corrupt = tmp_path / "corrupt_add.bacz"
+    corrupt.write_bytes(b"corrupt-payload")
+    with pytest.raises(StaleDatabaseError):
+        DatabaseManager.add_specs("org/repo/sim_a_k@main", store_path=corrupt, force=False, client=client)
+    recovered = DatabaseManager.add_specs("org/repo/sim_a_k@main", store_path=corrupt, force=True, client=client)
+    assert recovered.keywords.tolist() == [b"sim_a_k"]
+    assert DatabaseManager.load(store_path=corrupt).keywords.tolist() == [b"sim_a_k"]

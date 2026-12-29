@@ -11,7 +11,8 @@ from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.models import Reads
 from baclib.seq.reads.simulate import ReadSimulator
 
-from kaptor.db import DatabaseCompiler, Databases
+from kaptor.db.compiler import DatabaseCompiler
+from kaptor.db.models import Databases
 
 SENSE_CODONS: tuple[bytes, ...] = tuple(
     b"GCT GCC GCA GCG CGT CGC AAT AAC GAT GAC TGT TGC CAA CAG GAA GAG GGT GGC CAT CAC "
@@ -21,7 +22,7 @@ SENSE_CODONS: tuple[bytes, ...] = tuple(
 
 def make_dna(length: int, seed: int) -> bytes:
     """Generate deterministic random DNA of exact `length` via `Seqs.random`."""
-    return bytes(Seqs.random(n_seqs=1, length=length, rng=seed)[0].seq)
+    return bytes(Seqs.random(n_seqs=1, length=length, seed=seed)[0].seq)
 
 
 def make_orf(length_aa: int, seed: int) -> bytes:

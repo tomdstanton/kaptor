@@ -7,7 +7,7 @@ from baclib.seq.models import Seqs
 from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.simulate import ReadSimulator
 
-from kaptor.db import Databases
+from kaptor.db.models import Databases
 from kaptor.screen import ReadScreener
 from kaptor.typing import GeneState, LocusTyper, TypingProblem
 from tests.conftest import (

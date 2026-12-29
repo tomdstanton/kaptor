@@ -10,7 +10,7 @@ from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.assemble import LocusAssembler, LocusAssemblies
-from kaptor.db import Databases
+from kaptor.db.models import Databases
 from kaptor.typing import LocusTyper
 from tests.conftest import inject_insertion, simulate_paired_reads
 

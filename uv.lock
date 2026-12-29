@@ -12,8 +12,8 @@ resolution-markers = [
 
 [[package]]
 name = "baclib"
-version = "0.0.2.dev11+g90babf78d"
-source = { git = "https://github.com/tomdstanton/baclib.git?branch=main#90babf78d90c13a6ade1d38d8e968ee823c217dc" }
+version = "0.0.3.dev5+g0bf231ac4"
+source = { git = "https://github.com/tomdstanton/baclib.git?branch=main#0bf231ac4659cf2645fe6246e31b6982eb65eaf5" }
 dependencies = [
     { name = "numpy" },
 ]
@@ -582,8 +582,8 @@ wheels = [
 
 [[package]]
 name = "pyclio"
-version = "0.0.4"
-source = { git = "https://github.com/tomdstanton/clio.git?branch=main#dd9ecd2d34b527dca4d5c2c521c605041c42b63e" }
+version = "0.0.5"
+source = { git = "https://github.com/tomdstanton/clio.git?branch=main#d5d58113096f377377722eda1223690c0a381cfa" }
 
 [[package]]
 name = "pygments"

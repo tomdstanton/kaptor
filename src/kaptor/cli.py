@@ -6,32 +6,33 @@ Provides composable commands registered on [`App.CLI`][kaptor.cli.App]:
 - [`Screen`][kaptor.cli.Screen] (`kaptor screen`): quickly check reads for candidate loci.
 - [`Type`][kaptor.cli.Type] (`kaptor type`): identify K and O antigen loci and strain proportions.
 - [`Assemble`][kaptor.cli.Assemble] (`kaptor assemble`): assemble the reads matching each detected locus.
-- [`Tsv`][kaptor.cli.Tsv] (`kaptor tsv`): convert `.bacz` result files into TSV or CSV tables.
+- [`Tsv`][kaptor.cli.Tsv] (`kaptor tsv`): convert `.bacz` result files into TSV tables.
 - [`Info`][kaptor.cli.Info] (`kaptor info`): display installed version and package details.
 """
 
-import sys
+import numbers
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, Never, final
 
-from baclib.io.auto import BioIO
-from baclib.math.decomposition import DirichletModel
+from baclib.math.decomposition import Deconvolver
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.assembly import Assembler, SeederAssembler
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import SyncmerSeeder
-from clio.agent import AgentResult
+from clio.agent import AgentResult, StreamIO
 from clio.arg import Arg
 from clio.cli import Cli, PackageMeta
 from clio.color import Colors
 from clio.command import Command, CommandGroup
 
 from kaptor.assemble import LocusAssembler
-from kaptor.db import DatabaseManager, Databases
-from kaptor.pipeline import KaptorPipeline, ReadIngestor, StepEvent
+from kaptor.db.manager import DatabaseManager
+from kaptor.db.models import Databases
+from kaptor.events import StepEvent
+from kaptor.pipeline import KaptorPipeline, ReadIngestor
 from kaptor.screen import ReadScreener
 from kaptor.tsv import KaptorTsv
 from kaptor.typing import LocusTyper
@@ -41,6 +42,8 @@ from kaptor.typing import LocusTyper
 class _CliShared:
     r"""Shared CLI helpers for `stdout`/TTY checks, `stderr` spinners, and verbose summaries."""
 
+    DEFAULT_SCREEN_DECONVOLVER: ClassVar[Deconvolver] = Deconvolver(solver="em", bic_prune=False)
+    DEFAULT_TYPE_DECONVOLVER: ClassVar[Deconvolver] = Deconvolver(solver="em", min_weight=0.01, bic_prune=True)
     DEFAULT_ASSEMBLER: ClassVar[Assembler] = Assembler(
         k=31, min_count=2, min_base_qual=10, max_tip_len=62, max_bubble_len=124
     )
@@ -62,10 +65,6 @@ class _CliShared:
         raise TypeError("_CliShared is a static namespace and cannot be instantiated.")
 
     @staticmethod
-    def is_stdout(path: Path) -> bool:
-        return ReadIngestor.is_stdout(path)
-
-    @staticmethod
     def resolve_inputs(cmd: Command, inputs: Sequence[Path], long_reads: Path | None) -> tuple[Path, ...]:
         ReadIngestor.validate_single_stdin(inputs, long_reads)
         if inputs:
@@ -76,19 +75,59 @@ class _CliShared:
         return (Path("-"),)
 
     @staticmethod
-    def is_json_capture() -> bool:
-        return AgentResult._ACTIVE_MESSAGE_SINK.get() is not None
+    def emit_step(cli: Cli | None, ev: StepEvent, *, prefix: str | None = None) -> None:
+        if cli is None:
+            return
+
+        def _fmt() -> str:
+            label = f"{prefix} · {ev.step}" if prefix else ev.step
+            width = 22 if prefix else 18
+            dur = f"{ev.elapsed_s * 1000:7.1f} ms" if ev.elapsed_s < 1.0 else f"{ev.elapsed_s:8.2f} s"
+            metrics_str = ", ".join(
+                f"{k}={int(v):,}" if isinstance(v, numbers.Integral) and not isinstance(v, bool) else f"{k}={v}"
+                for k, v in ev.metrics.items()
+            )
+            suffix = f"  ({metrics_str})" if metrics_str else ""
+            return f"  {Colors.cyan(f'{label:<{width}}')} {dur}{suffix}"
+
+        cli.msg(_fmt)
 
     @staticmethod
-    def emit_step(cli: Cli | None, event: StepEvent) -> None:
+    def save_archive(batch: Any, output: Path, on_prog: Callable[[str], None] | None, done_msg: str) -> int:
+        if on_prog is not None:
+            on_prog(f"saving · writing {output}...")
+        size_bytes = ReadIngestor.save_bacz(batch, output)
+        if on_prog is not None:
+            on_prog(done_msg)
+        return size_bytes
+
+    @staticmethod
+    def emit_box(cli: Cli | None, title: str, rows: Sequence[tuple[str, str]]) -> None:
         if cli is not None:
-            metrics_str = ", ".join(f"{k}={v}" for k, v in event.metrics.items())
-            cli.msg(f"  {Colors.cyan(event.step):<14} {event.elapsed_s * 1000:7.1f} ms  ({metrics_str})")
+            width = max((len(k) for k, _ in rows), default=0)
+            cli.msg(lambda: Colors.box("\n".join(f"{k:<{width}} : {v}" for k, v in rows), title=title))
 
-    @staticmethod
-    def emit_box(cli: Cli | None, title: str, lines: Sequence[str], *, enabled: bool) -> None:
-        if enabled and cli is not None:
-            cli.msg(Colors.box("\n".join(lines), title=title))
+    @classmethod
+    def finish_archive(
+        cls,
+        cli: Cli | None,
+        title: str,
+        t0: float,
+        summary: dict[str, Any],
+        rows: Sequence[tuple[str, str]],
+    ) -> dict[str, Any]:
+        out = {**summary, "elapsed_s": ReadIngestor.active_elapsed_s(t0)}
+        disp_out = "stdout" if ReadIngestor.is_stdout(out["output"]) else out["output"]
+        cls.emit_box(
+            cli,
+            title,
+            [
+                *rows,
+                ("Archive", f"{disp_out} ({out['size_bytes']:,} bytes)"),
+                ("Elapsed", f"{out['elapsed_s']:.3f} s"),
+            ],
+        )
+        return out
 
     @classmethod
     @contextmanager
@@ -97,31 +136,36 @@ class _CliShared:
         cli: Cli | None,
         initial: str,
         *,
-        is_verbose: bool,
-        is_stdout: bool = False,
-    ) -> Generator[tuple[Callable[[str], None] | None, Callable[[StepEvent], None] | None]]:
-        use_spinner = (
-            cli is not None
-            and not is_stdout
-            and not cli.agent_mode
-            and not cls.is_json_capture()
-            and hasattr(sys.stderr, "isatty")
-            and sys.stderr.isatty()
-        )
-        if not use_spinner:
-            yield None, (lambda ev: cls.emit_step(cli, ev)) if is_verbose else None
+        output: Any = None,
+        inputs: Any = None,
+    ) -> Generator[Callable[[str], None] | None]:
+        ReadIngestor.reset_stdin_wait()
+        has_in = ReadIngestor.has_stdin(inputs)
+        is_piped = ReadIngestor.has_stdout(output) or has_in
+        if cli is None:
+            with StepEvent.listen(None):
+                yield None
             return
-        assert cli is not None
-        with cli.spinner(initial) as sp:
+        use_spinner = not is_piped and StreamIO.is_interactive("stderr", agent_mode=cli.agent_mode)
+        prefix = initial.split(" · ", 1)[0] if is_piped else None
+        with cli.spinner(initial, enabled=use_spinner, transient=cli.verbose) as sp:
 
             def _on_step(ev: StepEvent) -> None:
-                if is_verbose:
-                    sys.stderr.write("\r\033[2K")
-                    sys.stderr.flush()
-                    cls.emit_step(cli, ev)
                 sp.update(f"{ev.step} · complete")
+                cls.emit_step(cli, ev, prefix=prefix)
 
-            yield sp.update, _on_step
+            def _on_progress(step: str, total: int | None, unit: str, streaming_stdin: bool) -> Any:
+                label = f"  {prefix} · {step}" if prefix else f"  {step}"
+                return cli.progress(
+                    label,
+                    total=total,
+                    unit=unit,
+                    transient=True,
+                    enabled=not (streaming_stdin and has_in),
+                )
+
+            with StepEvent.listen(_on_step, progress=_on_progress):
+                yield sp.update if use_spinner else None
 
     @staticmethod
     def resolve_dbs(db: Sequence[str], store: Path | None) -> Databases:
@@ -147,7 +191,7 @@ class DbList(Command):
     ) -> list[dict[str, Any]]:
         r"""List installed and official reference databases."""
         rows = DatabaseManager.status_table(store_path=store, installed_only=installed, available_only=available)
-        if not _CliShared.is_json_capture():
+        if not AgentResult.is_capturing():
             if not rows:
                 print("No databases found.")
             else:
@@ -194,19 +238,29 @@ class DbAdd(Command):
     ) -> dict[str, Any]:
         r"""Download and save reference databases into `databases.bacz`."""
         t0 = time.perf_counter()
-        is_verbose = self.cli is not None and self.cli.verbose
-        with _CliShared.live_status(self.cli, "db add · fetching and compiling databases...", is_verbose=is_verbose):
+        store_str = str(DatabaseManager.default_path(store))
+        with _CliShared.live_status(self.cli, "db add · fetching and compiling databases...") as on_prog:
             added = DatabaseManager.add_specs(list(targets), branch=branch, store_path=store, force=force)
+            added_names = [bytes(k).decode("utf-8") for k in added.keywords.tolist()]
+            installed = DatabaseManager.installed(store_path=store)
+            if on_prog is not None:
+                on_prog(f"Added {len(added_names):,} database(s) ({len(installed):,} installed) -> {store_str}")
         summary = {
-            "store": str(DatabaseManager.default_path(store)),
-            "added": [bytes(k).decode("utf-8") for k in added.keywords.tolist()],
-            "installed": DatabaseManager.installed(store_path=store),
+            "store": store_str,
+            "added": added_names,
+            "installed": installed,
             "elapsed_s": round(time.perf_counter() - t0, 6),
         }
-        if self.cli is not None and not _CliShared.is_json_capture():
-            self.cli.msg(
-                f"Updated {summary['store']} (added={summary['added'] or 'none'}, installed={len(summary['installed'])})"
-            )
+        _CliShared.emit_box(
+            self.cli,
+            "kaptor db add",
+            [
+                ("Store", summary["store"]),
+                ("Added", ", ".join(summary["added"]) or "none"),
+                ("Installed", f"{len(summary['installed']):,} database(s)"),
+                ("Elapsed", f"{summary['elapsed_s']:.3f} s"),
+            ],
+        )
         return summary
 
 
@@ -228,16 +282,26 @@ class DbUpdate(Command):
     ) -> dict[str, Any]:
         r"""Check for newer versions and update installed databases."""
         t0 = time.perf_counter()
-        is_verbose = self.cli is not None and self.cli.verbose
-        with _CliShared.live_status(self.cli, "db update · checking upstream versions...", is_verbose=is_verbose):
+        store_str = str(DatabaseManager.default_path(store))
+        with _CliShared.live_status(self.cli, "db update · checking upstream versions...") as on_prog:
             updated = DatabaseManager.update(list(keywords), store_path=store, force=force)
+            updated_names = [bytes(k).decode("utf-8") for k in updated.keywords.tolist()]
+            if on_prog is not None:
+                on_prog(f"Updated {len(updated_names):,} database(s) -> {store_str}")
         summary = {
-            "store": str(DatabaseManager.default_path(store)),
-            "updated": [bytes(k).decode("utf-8") for k in updated.keywords.tolist()],
+            "store": store_str,
+            "updated": updated_names,
             "elapsed_s": round(time.perf_counter() - t0, 6),
         }
-        if self.cli is not None and not _CliShared.is_json_capture():
-            self.cli.msg(f"Updated {summary['updated'] or '0 databases (already up-to-date)'}.")
+        _CliShared.emit_box(
+            self.cli,
+            "kaptor db update",
+            [
+                ("Store", summary["store"]),
+                ("Updated", ", ".join(summary["updated"]) or "0 (already up to date)"),
+                ("Elapsed", f"{summary['elapsed_s']:.3f} s"),
+            ],
+        )
         return summary
 
 
@@ -264,7 +328,7 @@ class DbRemove(Command):
             "store": str(DatabaseManager.default_path(store)),
             "installed": [bytes(k).decode("utf-8") for k in remaining.keywords.tolist()],
         }
-        if self.cli is not None and not _CliShared.is_json_capture():
+        if self.cli is not None:
             self.cli.msg(f"Store {summary['store']} now has {len(summary['installed'])} installed database(s).")
         return summary
 
@@ -283,7 +347,7 @@ class DbReset(Command):
         r"""Delete the local reference database file."""
         path = DatabaseManager.default_path(store)
         DatabaseManager.reset(store_path=path)
-        if self.cli is not None and not _CliShared.is_json_capture():
+        if self.cli is not None:
             self.cli.msg(f"Removed {path}.")
         return {"store": str(path), "removed": True}
 
@@ -308,7 +372,7 @@ class DbInfo(Command):
         if keywords:
             wanted = set(keywords)
             rows = [row for row in rows if row["keyword"] in wanted]
-        if not _CliShared.is_json_capture():
+        if not AgentResult.is_capturing():
             if not rows:
                 print("No matching installed databases.")
             for row in rows:
@@ -376,34 +440,31 @@ class Screen(Command):
         sample: Annotated[
             str | None, Arg(short="-s", group="Inputs", help="Sample name recorded in the output.")
         ] = None,
-        solver: Annotated[
-            Literal["em", "vb"],
-            Arg(group="Screening", help="Method used to estimate candidate proportions (`em` or `vb`)."),
-        ] = "em",
+        deconvolver: Annotated[Deconvolver, Arg(group="Screening")] = _CliShared.DEFAULT_SCREEN_DECONVOLVER,
     ) -> dict[str, Any]:
         r"""Pre-filter reads and save candidate locus matches to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
-        is_verbose = self.cli is not None and self.cli.verbose
-        eff_solver: DirichletModel.Solver = solver
-        dbs = _CliShared.resolve_dbs(db, store)
-        pipe = KaptorPipeline(dbs=dbs, screener=ReadScreener(solver=eff_solver))
         with _CliShared.live_status(
             self.cli,
             "screen · finding candidate loci...",
-            is_verbose=is_verbose,
-            is_stdout=_CliShared.is_stdout(output),
-        ) as (on_prog, on_stp):
+            output=output,
+            inputs=(eff_inputs, long),
+        ) as on_prog:
+            dbs = _CliShared.resolve_dbs(db, store)
+            pipe = KaptorPipeline(dbs=dbs, screener=ReadScreener(deconvolver=deconvolver))
             hits = pipe.run_screen(
                 eff_inputs,
                 long_reads=long,
                 sample=sample,
                 interleaved=_CliShared.INTERLEAVED_MAP[interleaved],
-                on_step=on_stp,
             )
-            if on_prog is not None:
-                on_prog(f"saving · writing {output}...")
-            size_bytes = BioIO.write(output, hits, fmt="bacz")
+            size_bytes = _CliShared.save_archive(
+                hits,
+                output,
+                on_prog,
+                f"Screened {len(hits):,} candidate loci ({len(hits.reads):,} reads) -> {output}",
+            )
         summary = {
             "n_candidates": len(hits),
             "n_reads": len(hits.reads),
@@ -411,20 +472,20 @@ class Screen(Command):
             "n_mapped": hits.n_mapped,
             "output": str(output),
             "size_bytes": size_bytes,
-            "elapsed_s": round(time.perf_counter() - t0, 6),
         }
-        _CliShared.emit_box(
+        return _CliShared.finish_archive(
             self.cli,
             "kaptor screen",
+            t0,
+            summary,
             [
-                f"Candidates : {summary['n_candidates']:,} (mapped={summary['n_mapped']:,} / {summary['n_queries']:,})",
-                f"Reads      : {summary['n_reads']:,} sieved",
-                f"Archive    : {summary['output']} ({summary['size_bytes']:,} bytes)",
-                f"Elapsed    : {summary['elapsed_s']:.3f} s",
+                (
+                    "Candidates",
+                    f"{summary['n_candidates']:,} (mapped={summary['n_mapped']:,} / {summary['n_queries']:,})",
+                ),
+                ("Reads", f"{summary['n_reads']:,} sieved"),
             ],
-            enabled=is_verbose,
         )
-        return summary
 
 
 @final
@@ -473,10 +534,7 @@ class Type(Command):
         sample: Annotated[
             str | None, Arg(short="-s", group="Inputs", help="Sample name recorded in the output.")
         ] = None,
-        solver: Annotated[
-            Literal["em", "vb"],
-            Arg(group="Typing", help="Method used to estimate mixed-strain proportions (`em` or `vb`)."),
-        ] = "em",
+        deconvolver: Annotated[Deconvolver, Arg(group="Typing")] = _CliShared.DEFAULT_TYPE_DECONVOLVER,
         min_completeness: Annotated[
             float,
             Arg(group="Typing", help="Minimum fraction of expected locus genes (0 to 1) required for `Typeable`."),
@@ -492,32 +550,34 @@ class Type(Command):
         r"""Type loci from sequencing reads and save locus calls to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
-        is_verbose = self.cli is not None and self.cli.verbose
-        eff_solver: DirichletModel.Solver = solver
-        dbs = _CliShared.resolve_dbs(db, store)
+        screen_deconv = deconvolver.replace(min_weight=0.0, min_llr=0.0, bic_prune=False)
         typer = LocusTyper(
-            solver=eff_solver,
+            screener=ReadScreener(deconvolver=screen_deconv),
+            deconvolver=deconvolver,
             min_completeness=min_completeness,
             min_depth=min_depth,
             allow_below_threshold=allow_below_threshold,
         )
-        pipe = KaptorPipeline(dbs=dbs, screener=typer.screener, typer=typer)
         with _CliShared.live_status(
             self.cli,
             "type · typing loci from reads...",
-            is_verbose=is_verbose,
-            is_stdout=_CliShared.is_stdout(output),
-        ) as (on_prog, on_stp):
+            output=output,
+            inputs=(eff_inputs, long),
+        ) as on_prog:
+            dbs = _CliShared.resolve_dbs(db, store)
+            pipe = KaptorPipeline(dbs=dbs, screener=typer.screener, typer=typer)
             calls = pipe.run_type(
                 eff_inputs,
                 long_reads=long,
                 sample=sample,
                 interleaved=_CliShared.INTERLEAVED_MAP[interleaved],
-                on_step=on_stp,
             )
-            if on_prog is not None:
-                on_prog(f"saving · writing {output}...")
-            size_bytes = BioIO.write(output, calls, fmt="bacz")
+            size_bytes = _CliShared.save_archive(
+                calls,
+                output,
+                on_prog,
+                f"Typed {len(calls):,} call(s) ({len(calls.recruited_reads):,} reads) -> {output}",
+            )
         summary = {
             "sample": bytes(calls.samples[0]).decode("utf-8")
             if len(calls) > 0
@@ -541,20 +601,17 @@ class Type(Command):
             ],
             "output": str(output),
             "size_bytes": size_bytes,
-            "elapsed_s": round(time.perf_counter() - t0, 6),
         }
-        _CliShared.emit_box(
+        return _CliShared.finish_archive(
             self.cli,
             "kaptor type",
+            t0,
+            summary,
             [
-                f"Sample    : {summary['sample']} ({summary['n_calls']:,} call(s))",
-                f"Recruited : {summary['n_recruited_reads']:,} reads",
-                f"Archive   : {summary['output']} ({summary['size_bytes']:,} bytes)",
-                f"Elapsed   : {summary['elapsed_s']:.3f} s",
+                ("Sample", f"{summary['sample']} ({summary['n_calls']:,} call(s))"),
+                ("Recruited", f"{summary['n_recruited_reads']:,} reads"),
             ],
-            enabled=is_verbose,
         )
-        return summary
 
 
 @final
@@ -613,25 +670,26 @@ class Assemble(Command):
         r"""Assemble matched locus reads and save locus assembly graphs to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
-        is_verbose = self.cli is not None and self.cli.verbose
         pipe = KaptorPipeline(assembler=LocusAssembler(assembler=assembler, mdbg=mdbg, mode=mode))
         with _CliShared.live_status(
             self.cli,
             "assemble · building locus assemblies...",
-            is_verbose=is_verbose,
-            is_stdout=_CliShared.is_stdout(output),
-        ) as (on_prog, on_stp):
+            output=output,
+            inputs=(eff_inputs, long),
+        ) as on_prog:
             asm = pipe.run_assemble(
                 eff_inputs,
                 long_reads=long,
                 db_resolver=lambda: _CliShared.resolve_dbs(db, store),
                 sample=sample,
                 interleaved=_CliShared.INTERLEAVED_MAP[interleaved],
-                on_step=on_stp,
             )
-            if on_prog is not None:
-                on_prog(f"saving · writing {output}...")
-            size_bytes = BioIO.write(output, asm, fmt="bacz")
+            size_bytes = _CliShared.save_archive(
+                asm,
+                output,
+                on_prog,
+                f"Assembled {len(asm):,} loci ({asm.total_nodes:,} unitigs) -> {output}",
+            )
         summary = {
             "n_loci": len(asm),
             "n_unitigs": asm.total_nodes,
@@ -639,25 +697,22 @@ class Assemble(Command):
             "n_walks": len(asm.paths),
             "output": str(output),
             "size_bytes": size_bytes,
-            "elapsed_s": round(time.perf_counter() - t0, 6),
         }
-        _CliShared.emit_box(
+        return _CliShared.finish_archive(
             self.cli,
             "kaptor assemble",
+            t0,
+            summary,
             [
-                f"Loci    : {summary['n_loci']:,} ({summary['n_unitigs']:,} unitigs, {summary['n_edges']:,} edges)",
-                f"Walks   : {summary['n_walks']:,}",
-                f"Archive : {summary['output']} ({summary['size_bytes']:,} bytes)",
-                f"Elapsed : {summary['elapsed_s']:.3f} s",
+                ("Loci", f"{summary['n_loci']:,} ({summary['n_unitigs']:,} unitigs, {summary['n_edges']:,} edges)"),
+                ("Walks", f"{summary['n_walks']:,}"),
             ],
-            enabled=is_verbose,
         )
-        return summary
 
 
 @final
 class Tsv(Command):
-    r"""Convert one or more `.bacz` result files into a TSV or CSV table."""
+    r"""Convert one or more `.bacz` result files into a TSV table."""
 
     name = "tsv"
 
@@ -677,7 +732,7 @@ class Tsv(Command):
             Arg(
                 short="-o",
                 group="Outputs",
-                help="Output TSV/CSV file (`.gz`/`.bz2`/`.xz`/`.zst` supported), or `-` to print to stdout.",
+                help="Output TSV file (`.gz`/`.bz2`/`.xz`/`.zst` supported), or `-` to print to stdout.",
             ),
         ] = Path("-"),
         table: Annotated[
@@ -694,52 +749,50 @@ class Tsv(Command):
                 short="-c", group="Formatting", help="Keep or reorder specific columns (repeatable or comma-separated)."
             ),
         ] = None,
-        sep: Annotated[
-            str | None,
-            Arg(group="Formatting", help="Column delimiter (defaults to tab, or `,` for `.csv` files)."),
-        ] = None,
         no_header: Annotated[bool, Arg(group="Formatting", help="Omit the header row.")] = False,
         precision: Annotated[
             int, Arg(group="Formatting", help="Decimal places for floating-point values (0 to 15).")
         ] = 6,
         na: Annotated[str, Arg(group="Formatting", help="Text written for missing or NaN values.")] = "NA",
     ) -> dict[str, Any]:
-        r"""Convert one or more matching `.bacz` files into one TSV/CSV table."""
+        r"""Convert one or more matching `.bacz` files into one TSV table."""
         eff_inputs = _CliShared.resolve_inputs(self, inputs, None)
-        is_stdout = _CliShared.is_stdout(output)
-        is_verbose = self.cli is not None and self.cli.verbose and not is_stdout
-        if is_stdout:
+        is_out_std = ReadIngestor.is_stdout(output)
+        if is_out_std and (StreamIO.is_tty("stdout") or AgentResult.is_capturing()):
             return KaptorTsv.export(
                 eff_inputs,
                 "-",
                 table=table,
                 columns=columns,
                 header=not no_header,
-                sep=sep,
                 na_rep=na,
                 float_precision=precision,
             )
-        with _CliShared.live_status(self.cli, "tsv · exporting...", is_verbose=is_verbose):
+        dest: str | Path = "-" if is_out_std else output
+        with _CliShared.live_status(self.cli, "tsv · exporting...", output=output, inputs=eff_inputs) as on_prog:
             summary = KaptorTsv.export(
                 eff_inputs,
-                output,
+                dest,
                 table=table,
                 columns=columns,
                 header=not no_header,
-                sep=sep,
                 na_rep=na,
                 float_precision=precision,
             )
+            if on_prog is not None:
+                on_prog(
+                    f"Exported {summary['batch_type']}.{summary['table']} ({summary['bytes_written']:,} B) -> {output}"
+                )
+        disp_out = "stdout" if is_out_std else summary["output"]
         _CliShared.emit_box(
             self.cli,
             "kaptor tsv",
             [
-                f"Inputs  : {summary['n_inputs']:,} archive(s)",
-                f"Table   : {summary['batch_type']}.{summary['table']} ({len(summary['columns'])} cols)",
-                f"Output  : {summary['output']} ({summary['bytes_written']:,} B)",
-                f"Elapsed : {summary['elapsed_s']:.3f} s",
+                ("Inputs", f"{summary['n_inputs']:,} archive(s)"),
+                ("Table", f"{summary['batch_type']}.{summary['table']} ({len(summary['columns'])} cols)"),
+                ("Output", f"{disp_out} ({summary['bytes_written']:,} B)"),
+                ("Elapsed", f"{summary['elapsed_s']:.3f} s"),
             ],
-            enabled=is_verbose,
         )
         return summary
 
@@ -787,7 +840,7 @@ class App:
                 "Commands (`screen`, `type`, `assemble`) accept FASTQ files (`R1 [R2]`), saved `.bacz` files, "
                 "or piped input (`-`) and write compact `.bacz` results to `-o` (or stdout when piped, refusing to "
                 "print binary data directly to a terminal). `kaptor tsv` converts one or more `.bacz` files into "
-                "plain or compressed TSV/CSV tables."
+                "plain or compressed TSV tables."
             ),
             "tips": (
                 "Pass `--json` to print a structured summary in the terminal, `--dry-run` to validate flags "
@@ -800,11 +853,6 @@ class App:
         r"""Prevent instantiation of static CLI namespace."""
         raise TypeError(f"{cls.__name__} is a static CLI namespace and cannot be instantiated.")
 
-    @classmethod
-    def main(cls, argv: Sequence[str] | None = None) -> None:
-        r"""Execute the kaptor CLI entrypoint."""
-        cls.CLI.run(argv)
-
 
 if __name__ == "__main__":
-    App.main()
+    raise SystemExit(App.CLI())

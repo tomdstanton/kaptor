@@ -31,7 +31,7 @@ cli = ["pyclio"]
 all = ["kaptor[cli]"]
 
 [project.scripts]
-kaptor = "kaptor.cli:App.main"
+kaptor = "kaptor.cli:App.CLI"
 
 [dependency-groups]
 docs = [

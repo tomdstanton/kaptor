@@ -1,4 +1,4 @@
-r"""Composable read screening, locus typing, and targeted assembly pipeline ([`StepEvent`][kaptor.pipeline.StepEvent], [`ReadIngestor`][kaptor.pipeline.ReadIngestor], [`KaptorPipeline`][kaptor.pipeline.KaptorPipeline]).
+r"""Composable read screening, locus typing, and targeted assembly pipeline ([`StepEvent`][kaptor.events.StepEvent], [`ReadIngestor`][kaptor.pipeline.ReadIngestor], [`KaptorPipeline`][kaptor.pipeline.KaptorPipeline]).
 
 Coordinates read loading and filtering across single-end, paired-end (`R1 R2`), interleaved
 [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), [FASTA](https://en.wikipedia.org/wiki/FASTA_format),
@@ -7,17 +7,19 @@ Coordinates read loading and filtering across single-end, paired-end (`R1 R2`), 
 [`LocusCalls`][kaptor.typing.LocusCalls], [`LocusAssemblies`][kaptor.assemble.LocusAssemblies]).
 """
 
+import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from io import BufferedIOBase, RawIOBase
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import IO, Any, ClassVar, Literal, cast, final
 
 import numpy as np
 from baclib.hashing import BloomFilter
 from baclib.io.auto import BioIO
 from baclib.io.bacz import BaczReader
-from baclib.io.base import BioFormat, _BaseIO
+from baclib.io.base import BioFormat, PeekableReader
 from baclib.io.fastq import FastqReader
 from baclib.pipeline import Pipeline
 from baclib.seq.hashing import NtHash2
@@ -25,20 +27,33 @@ from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.models import ReadChemistry, ReadInfo, Reads
 from baclib.seq.reads.qc import ReadTrimmer
+from baclib.struct import Batch
 
 from kaptor.assemble import LocusAssembler, LocusAssemblies
-from kaptor.db import Databases
+from kaptor.db.models import Databases
+from kaptor.events import StepEvent
 from kaptor.screen import ReadScreener, ScreenHits
 from kaptor.typing import LocusCalls, LocusTyper
 
 
-@dataclass(frozen=True, slots=True)
-class StepEvent:
-    r"""Immutable timing and summary event emitted as each pipeline step finishes."""
+@final
+class _TimedStdinReader(BufferedIOBase):
+    r"""Non-closing `stdin` wrapper recording upstream pipe wait seconds in `StepEvent`."""
 
-    step: str
-    elapsed_s: float
-    metrics: dict[str, Any] = field(default_factory=dict)
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int | None = -1) -> bytes:
+        t0 = time.perf_counter()
+        chunk = self._raw.read(-1 if size is None else size)
+        StepEvent.record_stdin_wait(time.perf_counter() - t0)
+        return chunk if isinstance(chunk, bytes) else bytes(chunk)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(65_536 if size < 0 else size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +68,8 @@ class ReadIngestor:
 
     type InterleavedMode = bool | Literal["auto"]
 
-    STDIN_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdin", "/dev/stdin"})
-    STDOUT_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdout", "/dev/stdout"})
+    STDIN_SENTINELS: ClassVar[frozenset[str]] = BioIO.STDIN_SENTINELS
+    STDOUT_SENTINELS: ClassVar[frozenset[str]] = BioIO.STDOUT_SENTINELS
     READ_SUFFIXES: ClassVar[tuple[str, ...]] = (".fastq", ".fq", ".fasta", ".fna", ".fa", ".fas", ".gfa", ".bacz")
     MATE_TAGS: ClassVar[tuple[str, ...]] = ("_R1_001", "_R1", "_1", ".R1", ".1")
     AUTO_LONG_MIN_BP: ClassVar[int] = 1_000
@@ -74,8 +89,8 @@ class ReadIngestor:
 
     @classmethod
     def is_stdin(cls, value: Any) -> bool:
-        r"""Return `True` if `value` matches a sentinel in `STDIN_SENTINELS`."""
-        return isinstance(value, (str, Path)) and str(value) in cls.STDIN_SENTINELS
+        r"""Return `True` if `value` matches `STDIN_SENTINELS`."""
+        return BioIO.is_stdin(value)
 
     @classmethod
     def is_local_path(cls, source: Any) -> bool:
@@ -84,24 +99,111 @@ class ReadIngestor:
 
     @classmethod
     def is_stdout(cls, value: Any) -> bool:
-        r"""Return `True` if `value` matches a sentinel in `STDOUT_SENTINELS`."""
-        return isinstance(value, (str, Path)) and str(value) in cls.STDOUT_SENTINELS
+        r"""Return `True` if `value` matches `STDOUT_SENTINELS`."""
+        return BioIO.is_stdout(value)
 
     @classmethod
-    def _count_stdin_refs(cls, value: Any) -> int:
-        if value is None or isinstance(value, (bytes, bytearray, memoryview)):
+    def _count_stream_refs(cls, value: Any, sentinels: frozenset[str]) -> int:
+        if (
+            value is None
+            or isinstance(value, (bytes, bytearray, memoryview))
+            or hasattr(value, "read")
+            or hasattr(value, "write")
+        ):
             return 0
         if isinstance(value, (str, Path)):
-            return 1 if cls.is_stdin(value) else 0
-        if isinstance(value, Sequence):
-            return sum(cls._count_stdin_refs(item) for item in value)
+            return 1 if str(value) in sentinels else 0
+        if isinstance(value, Iterable):
+            return sum(cls._count_stream_refs(item, sentinels) for item in value)
         return 0
+
+    @classmethod
+    def has_stdin(cls, *sources: Any) -> bool:
+        r"""Return `True` if any argument (or nested iterable element) references standard input."""
+        return cls._count_stream_refs(sources, cls.STDIN_SENTINELS) > 0
+
+    @classmethod
+    def has_stdout(cls, *targets: Any) -> bool:
+        r"""Return `True` if any argument (or nested iterable element) references standard output."""
+        return cls._count_stream_refs(targets, cls.STDOUT_SENTINELS) > 0
 
     @classmethod
     def validate_single_stdin(cls, *sources: Any) -> None:
         r"""Ensure at most one input argument references standard input in a single invocation."""
-        if sum(cls._count_stdin_refs(src) for src in sources) > 1:
+        if cls._count_stream_refs(sources, cls.STDIN_SENTINELS) > 1:
             raise ValueError("Standard input ('-') can only be read once per command.")
+
+    @classmethod
+    def reset_stdin_wait(cls) -> None:
+        r"""Reset accumulated `stdin` upstream pipe wait time for the current command."""
+        StepEvent.reset_stdin_wait()
+
+    @classmethod
+    def stdin_wait_s(cls) -> float:
+        r"""Return cumulative upstream `stdin` read-wait seconds recorded in the current context."""
+        return StepEvent.stdin_wait_s()
+
+    @classmethod
+    def active_elapsed_s(cls, t0: float, *, wait0: float = 0.0) -> float:
+        r"""Return elapsed seconds since `t0` excluding time blocked reading upstream `stdin`."""
+        return StepEvent.active_elapsed_s(t0, wait0=wait0)
+
+    @classmethod
+    def open_stdin(cls) -> PeekableReader:
+        r"""Open `sys.stdin.buffer` as a non-closing magic-decompressed `PeekableReader` tracking wait time."""
+        raw_in: Any = getattr(sys.stdin, "buffer", sys.stdin)
+        return BioIO.open_stream(PeekableReader(_TimedStdinReader(raw_in), close_raw=False))
+
+    @classmethod
+    def open_stream(cls, source: Any) -> PeekableReader:
+        r"""Open `source` as a magic-decompressed `PeekableReader`, timing `stdin` and preserving caller streams."""
+        if cls.is_stdin(source):
+            return cls.open_stdin()
+        if not isinstance(source, (str, Path, bytes, bytearray, memoryview, PeekableReader)):
+            return BioIO.open_stream(PeekableReader(source, close_raw=False))
+        return BioIO.open_stream(source)
+
+    @classmethod
+    def open_bacz_reader(cls, source: Any) -> BaczReader:
+        r"""Open a forward-streaming `.bacz` v2 `BaczReader` from a path, stdin, stream, or buffer."""
+        if isinstance(source, PeekableReader):
+            if not BaczReader.sniff(source.peek(8)):
+                source.close()
+                raise ValueError("Expected a binary .bacz archive stream, got non-BACZ content.")
+            return BaczReader(source)
+        if cls.is_stdin(source):
+            return cls.open_bacz_reader(cls.open_stdin())
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            rdr = BaczReader.from_bytes(source)
+            head = rdr._handle.peek(8) if isinstance(rdr._handle, PeekableReader) else bytes(memoryview(source)[:8])
+            if not BaczReader.sniff(head):
+                rdr.close()
+                raise ValueError("Expected a binary .bacz archive, got non-BACZ content.")
+            return rdr
+        if isinstance(source, (str, Path)):
+            in_path = Path(source)
+            if not in_path.is_file():
+                raise FileNotFoundError(f"Archive does not exist: {in_path}")
+            return BaczReader.from_file(in_path)
+        stream = cls.open_stream(source)
+        if not BaczReader.sniff(stream.peek(8)):
+            stream.close()
+            raise ValueError("Expected a binary .bacz archive stream, got non-BACZ content.")
+        return BaczReader(stream)
+
+    @classmethod
+    def save_bacz(
+        cls,
+        batch: Batch[Any],
+        dest: str | Path | IO[bytes] | BufferedIOBase | RawIOBase,
+    ) -> int:
+        r"""Write `batch` atomically to a `.bacz` file or directly to stdout / a binary stream."""
+        if cls.is_stdout(dest) or hasattr(dest, "write"):
+            target: Any = "-" if cls.is_stdout(dest) else dest
+            return BioIO.write(target, batch, fmt="bacz")
+        out = Path(cast(str | Path, dest))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        return BioIO.write(out, batch, fmt="bacz")
 
     @classmethod
     def normalize_inputs(cls, inputs: Any, *, long_reads: Any = None) -> list[Any]:
@@ -129,7 +231,7 @@ class ReadIngestor:
             eff = fallback
         if not isinstance(eff, (str, Path)) or cls.is_stdin(eff):
             return b"stdin"
-        stem, _ = _BaseIO.strip_compression(Path(eff).name)
+        stem, _ = BioIO.strip_compression(Path(eff).name)
         lower = stem.lower()
         for ext in cls.READ_SUFFIXES:
             if lower.endswith(ext):
@@ -143,24 +245,46 @@ class ReadIngestor:
 
     @classmethod
     def stamp_long_reads(cls, reads: Reads, *, force: bool = False) -> Reads:
-        r"""Stamp `ReadInfo.IS_LONG` and populate `UNKNOWN` `ReadInfo.CHEMISTRY` (`ONT` vs `ILLUMINA`)."""
+        r"""Stamp `ReadInfo.IS_LONG` and infer `UNKNOWN` `ReadInfo.CHEMISTRY` (`PACBIO_HIFI` / `ONT_DUPLEX` / `ONT` / `ILLUMINA`)."""
         if len(reads) == 0:
             return reads
         infos = reads.infos
-        long_bit = np.uint32(ReadInfo.IS_LONG.encode(1))
-        should_long = force or (reads.n_pairs == 0 and bool(np.any(reads.lengths >= cls.AUTO_LONG_MIN_BP)))
+        long_bit = np.uint32(ReadInfo.IS_LONG.pack(1))
+        should_long = force or (
+            not bool(reads.is_long_mask.any())
+            and reads.n_pairs == 0
+            and bool(np.any(reads.lengths >= cls.AUTO_LONG_MIN_BP))
+        )
+        changed = False
         if should_long and not bool(reads.is_long_mask.all()):
             infos = infos | long_bit
-        unk_mask = ReadInfo.CHEMISTRY.extract_array(infos) == np.uint32(0)
+            changed = True
+        unk_mask = ReadInfo.CHEMISTRY.extract_array(infos) == np.uint32(ReadChemistry.UNKNOWN)
         if bool(np.any(unk_mask)):
             is_long_arr = (infos & long_bit) != np.uint32(0)
+            unk_long = unk_mask & is_long_arr
+            long_chem = ReadChemistry.ONT
+            if bool(np.any(unk_long)):
+                sub = reads[unk_long][:2_000]
+                if len(sub.quals) > 0 and not bool(np.all(sub.quals == sub.quals[0])):
+                    med_err = float(np.median(sub.expected_errors() / np.maximum(sub.lengths.astype(np.float32), 1.0)))
+                    long_chem = (
+                        ReadChemistry.PACBIO_HIFI
+                        if med_err <= 0.002
+                        else (ReadChemistry.ONT_DUPLEX if med_err <= 0.006 else ReadChemistry.ONT)
+                    )
+            clear_c = np.uint32(~ReadInfo.CHEMISTRY.mask & 0xFFFFFFFF)
             chem_bits = np.where(
                 is_long_arr,
-                np.uint32(ReadInfo.CHEMISTRY.pack(int(ReadChemistry.ONT))),
+                np.uint32(ReadInfo.CHEMISTRY.pack(int(long_chem))),
                 np.uint32(ReadInfo.CHEMISTRY.pack(int(ReadChemistry.ILLUMINA))),
             )
-            infos = np.where(unk_mask, infos | chem_bits, infos)
-        return reads if infos is reads.infos else reads.replace(infos=infos)
+            stamped = (infos & clear_c) | chem_bits
+            infos = (
+                stamped if bool(np.all(unk_mask)) else np.where(unk_mask, stamped, infos).astype(np.uint32, copy=False)
+            )
+            changed = True
+        return reads.replace(infos=infos) if changed else reads
 
     def trim_reads(self, reads: Reads) -> Reads:
         r"""Apply short-read `ReadTrimmer` strictly to non-long reads (`~reads.is_long_mask`)."""
@@ -250,7 +374,7 @@ class ReadIngestor:
             size = path.stat().st_size
         except OSError:
             return False
-        _, comp = _BaseIO.strip_compression(path.name)
+        _, comp = BioIO.strip_compression(path.name)
         return size < (cls.DIRECT_GZIP_MAX_BYTES if comp else cls.DIRECT_PLAIN_MAX_BYTES)
 
     def _sieve_local_path(
@@ -383,17 +507,28 @@ class ReadIngestor:
                 if len(clean) > 0:
                     parts.append(clean)
             else:
-                for chunk in BioIO.iter_batches(
-                    items[0],
-                    Reads,
-                    r2=items[1],
-                    batch_size=self.batch_size,
-                    chunk_size=self.FASTQ_CHUNK_BYTES,
-                    **pair_kw,
-                ):
-                    clean = self._prepare_chunk(chunk, force_long=False, trim=True)
-                    if len(clean) > 0:
-                        parts.append(clean)
+                opened_stdin: list[PeekableReader] = []
+                src0: Any = self.open_stdin() if self.is_stdin(items[0]) else items[0]
+                if isinstance(src0, PeekableReader):
+                    opened_stdin.append(src0)
+                src1: Any = self.open_stdin() if self.is_stdin(items[1]) else items[1]
+                if isinstance(src1, PeekableReader):
+                    opened_stdin.append(src1)
+                try:
+                    for chunk in BioIO.iter_batches(
+                        src0,
+                        Reads,
+                        r2=src1,
+                        batch_size=self.batch_size,
+                        chunk_size=self.FASTQ_CHUNK_BYTES,
+                        **pair_kw,
+                    ):
+                        clean = self._prepare_chunk(chunk, force_long=False, trim=True)
+                        if len(clean) > 0:
+                            parts.append(clean)
+                finally:
+                    for st in opened_stdin:
+                        st.close()
         elif len(items) == 1:
             if self.is_local_path(items[0]):
                 p0 = Path(items[0])
@@ -408,7 +543,7 @@ class ReadIngestor:
                     trim=True,
                 )
             else:
-                with BioIO.open_stream(items[0]) as stream:
+                with self.open_stream(items[0]) as stream:
                     primary = self.sieve_from_stream(
                         stream,
                         source=items[0],
@@ -435,7 +570,7 @@ class ReadIngestor:
                     trim=False,
                 )
             else:
-                with BioIO.open_stream(long_reads) as stream:
+                with self.open_stream(long_reads) as stream:
                     lr = self.sieve_from_stream(
                         stream,
                         source=long_reads,
@@ -478,7 +613,7 @@ class ReadIngestor:
                 trim=True,
             )
             return None, sieved
-        with BioIO.open_stream(source) as stream:
+        with self.open_stream(source) as stream:
             if BaczReader.sniff(stream.peek(self.PEEK_BYTES)):
                 with BaczReader(stream) as rdr:
                     return rdr.load(), None
@@ -500,7 +635,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
     r"""Composable read screening, locus typing, and targeted assembly pipeline.
 
     Attributes:
-        dbs: Reference [`Databases`][kaptor.db.Databases] searched when `dbs` is not passed per call.
+        dbs: Reference [`Databases`][kaptor.db.models.Databases] searched when `dbs` is not passed per call.
         trimmer: Optional `ReadTrimmer` applied to short reads before screening and typing.
         screener: [`ReadScreener`][kaptor.screen.ReadScreener] that shortlists candidate loci.
         typer: [`LocusTyper`][kaptor.typing.LocusTyper] that types loci and estimates strain proportions.
@@ -510,7 +645,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         Run typing and targeted locus assembly from paired-end FASTQ files:
 
         ```python
-        from kaptor.db import DatabaseManager
+        from kaptor.db.manager import DatabaseManager
         from kaptor.pipeline import KaptorPipeline
 
         pipe = KaptorPipeline(dbs=DatabaseManager.resolve())
@@ -547,16 +682,6 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             interleaved=interleaved,
             bloom_fpr=bloom_fpr,
         )
-
-    @staticmethod
-    def _emit_step(
-        on_step: Callable[[StepEvent], None] | None,
-        step: str,
-        t0: float,
-        **metrics: Any,
-    ) -> None:
-        if on_step is not None:
-            on_step(StepEvent(step=step, elapsed_s=time.perf_counter() - t0, metrics=metrics))
 
     @staticmethod
     def _sieve_metrics(sieved: Reads) -> dict[str, int]:
@@ -600,7 +725,6 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-        on_step: Callable[[StepEvent], None] | None = None,
     ) -> ScreenHits:
         r"""Pre-filter reads and shortlist candidate loci into [`ScreenHits`][kaptor.screen.ScreenHits]."""
         eff_dbs = self.dbs if dbs is None else dbs
@@ -609,7 +733,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
 
         if len(items) == 1 and long_reads is None:
-            t_sieve = time.perf_counter()
+            t_sieve, w0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
             loaded, sieved = ing.ingest_single_or_bacz(
                 items[0],
                 get_bloom_and_seeder=lambda: (
@@ -619,37 +743,38 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 ),
             )
             if isinstance(loaded, ScreenHits):
-                self._emit_step(on_step, "screen", t_sieve, candidates=len(loaded), reads=len(loaded.reads))
+                StepEvent.emit("screen", t_sieve, {"candidates": len(loaded), "reads": len(loaded.reads)}, wait0=w0)
                 return loaded
             if isinstance(loaded, Reads):
                 if len(eff_dbs.active_loci) == 0:
                     return ScreenHits.empty()
+                t_scr = time.perf_counter()
                 prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
                 hits = self.screener(prepared, eff_dbs, sample=eff_sample)
-                self._emit_step(on_step, "screen", t_sieve, candidates=len(hits), reads=len(hits.reads))
+                StepEvent.emit("screen", t_scr, {"candidates": len(hits), "reads": len(hits.reads)})
                 return hits
             if loaded is not None:
                 raise TypeError(f"`screen` expects reads or `ScreenHits`, got `{type(loaded).__name__}` `.bacz`.")
             assert sieved is not None
-            self._emit_step(on_step, "sieve", t_sieve, **self._sieve_metrics(sieved))
+            StepEvent.emit("sieve", t_sieve, self._sieve_metrics(sieved), wait0=w0)
             t_scr = time.perf_counter()
             hits = self.screener(sieved, eff_dbs, sample=eff_sample)
-            self._emit_step(on_step, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
+            StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
             return hits
 
         if len(eff_dbs.active_loci) == 0:
             return ScreenHits.empty()
-        t_sieve = time.perf_counter()
+        t_sieve, w0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
         sieved = ing.sieve_inputs(
             items,
             long_reads=long_reads,
             bloom=eff_dbs.bloom_filter(fpr=bloom_fpr),
             seeder=eff_dbs.seeder,
         )
-        self._emit_step(on_step, "sieve", t_sieve, **self._sieve_metrics(sieved))
+        StepEvent.emit("sieve", t_sieve, self._sieve_metrics(sieved), wait0=w0)
         t_scr = time.perf_counter()
         hits = self.screener(sieved, eff_dbs, sample=eff_sample)
-        self._emit_step(on_step, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
+        StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
         return hits
 
     def run_type(
@@ -662,7 +787,6 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-        on_step: Callable[[StepEvent], None] | None = None,
     ) -> LocusCalls:
         r"""Type loci and estimate strain proportions from reads, `Reads` `.bacz`, or `ScreenHits` `.bacz`."""
         eff_dbs = self.dbs if dbs is None else dbs
@@ -670,7 +794,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         items = ing.normalize_inputs(inputs, long_reads=long_reads)
 
         if len(items) == 1 and long_reads is None:
-            t0 = time.perf_counter()
+            t0, w0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
             loaded, sieved = ing.ingest_single_or_bacz(
                 items[0],
                 get_bloom_and_seeder=lambda: (
@@ -680,32 +804,34 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 ),
             )
             if isinstance(loaded, LocusCalls):
-                self._emit_step(on_step, "type", t0, calls=len(loaded))
+                StepEvent.emit("type", t0, {"calls": len(loaded)}, wait0=w0)
                 return loaded
             if isinstance(loaded, ScreenHits):
+                t_ty = time.perf_counter()
                 calls = self.typer.type_screened(loaded, eff_dbs, sample=sample)
-                self._emit_step(on_step, "type", t0, calls=len(calls), recruited=len(calls.recruited_reads))
+                StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 return calls
             if isinstance(loaded, Reads):
                 eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
+                t_scr = time.perf_counter()
                 prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
                 hits = self.screener(prepared, eff_dbs, sample=eff_sample)
-                self._emit_step(on_step, "screen", t0, candidates=len(hits), reads=len(hits.reads))
+                StepEvent.emit("screen", t_scr, {"candidates": len(hits), "reads": len(hits.reads)})
                 t_ty = time.perf_counter()
                 calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
-                self._emit_step(on_step, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
+                StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 return calls
             if loaded is not None:
                 raise TypeError(f"`type` expects reads, `ScreenHits`, or `LocusCalls`, got `{type(loaded).__name__}`.")
             assert sieved is not None
             eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
-            self._emit_step(on_step, "sieve", t0, **self._sieve_metrics(sieved))
+            StepEvent.emit("sieve", t0, self._sieve_metrics(sieved), wait0=w0)
             t_scr = time.perf_counter()
             hits = self.screener(sieved, eff_dbs, sample=eff_sample)
-            self._emit_step(on_step, "screen", t_scr, candidates=len(hits), mapped=hits.n_mapped)
+            StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
             t_ty = time.perf_counter()
             calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
-            self._emit_step(on_step, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
+            StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
             return calls
 
         hits = self.run_screen(
@@ -716,11 +842,10 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             batch_size=batch_size,
             interleaved=interleaved,
             bloom_fpr=bloom_fpr,
-            on_step=on_step,
         )
         t_ty = time.perf_counter()
         calls = self.typer.type_screened(hits, eff_dbs, sample=sample)
-        self._emit_step(on_step, "type", t_ty, calls=len(calls), recruited=len(calls.recruited_reads))
+        StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
         return calls
 
     def run_assemble(
@@ -734,7 +859,6 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-        on_step: Callable[[StepEvent], None] | None = None,
     ) -> LocusAssemblies:
         r"""Assemble matched locus reads from `LocusCalls` `.bacz`, `ScreenHits` `.bacz`, or raw reads."""
         ing = self._ingestor(batch_size=batch_size, interleaved=interleaved, bloom_fpr=bloom_fpr)
@@ -753,7 +877,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             return resolved
 
         if len(items) == 1 and long_reads is None:
-            t0 = time.perf_counter()
+            t0, w0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
             loaded, sieved = ing.ingest_single_or_bacz(
                 items[0],
                 get_bloom_and_seeder=lambda: (
@@ -763,35 +887,48 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 ),
             )
             if isinstance(loaded, LocusAssemblies):
-                self._emit_step(on_step, "assemble", t0, **self._asm_metrics(loaded))
+                StepEvent.emit("assemble", t0, self._asm_metrics(loaded), wait0=w0)
                 return loaded
             if isinstance(loaded, LocusCalls):
+                t_a = time.perf_counter()
                 asm = self.assembler(loaded)
-                self._emit_step(on_step, "assemble", t0, **self._asm_metrics(asm))
+                StepEvent.emit("assemble", t_a, self._asm_metrics(asm))
                 return asm
             if isinstance(loaded, ScreenHits):
+                t_ty = time.perf_counter()
                 calls = self.typer.type_screened(loaded, _get_dbs(), sample=sample)
-                self._emit_step(on_step, "type", t0, calls=len(calls), recruited=len(calls.recruited_reads))
+                StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 t_a = time.perf_counter()
                 asm = self.assembler(calls)
-                self._emit_step(on_step, "assemble", t_a, **self._asm_metrics(asm))
+                StepEvent.emit("assemble", t_a, self._asm_metrics(asm))
                 return asm
             if isinstance(loaded, Reads):
                 eff_dbs = _get_dbs()
                 eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
+                t_scr = time.perf_counter()
                 prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
                 hits = self.screener(prepared, eff_dbs, sample=eff_sample)
+                StepEvent.emit("screen", t_scr, {"candidates": len(hits), "reads": len(hits.reads)})
+                t_ty = time.perf_counter()
                 calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
+                StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
+                t_a = time.perf_counter()
                 asm = self.assembler(calls)
-                self._emit_step(on_step, "assemble", t0, **self._asm_metrics(asm))
+                StepEvent.emit("assemble", t_a, self._asm_metrics(asm))
                 return asm
             assert sieved is not None
             eff_dbs = _get_dbs()
             eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
+            StepEvent.emit("sieve", t0, self._sieve_metrics(sieved), wait0=w0)
+            t_scr = time.perf_counter()
             hits = self.screener(sieved, eff_dbs, sample=eff_sample)
+            StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
+            t_ty = time.perf_counter()
             calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
+            StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
+            t_a = time.perf_counter()
             asm = self.assembler(calls)
-            self._emit_step(on_step, "assemble", t0, **self._asm_metrics(asm))
+            StepEvent.emit("assemble", t_a, self._asm_metrics(asm))
             return asm
 
         calls = self.run_type(
@@ -802,9 +939,8 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             batch_size=batch_size,
             interleaved=interleaved,
             bloom_fpr=bloom_fpr,
-            on_step=on_step,
         )
         t_a = time.perf_counter()
         asm = self.assembler(calls)
-        self._emit_step(on_step, "assemble", t_a, **self._asm_metrics(asm))
+        StepEvent.emit("assemble", t_a, self._asm_metrics(asm))
         return asm

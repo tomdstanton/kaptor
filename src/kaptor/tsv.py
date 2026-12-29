@@ -1,4 +1,4 @@
-r"""Tab-separated (TSV / CSV) writers and multi-file exporter for kaptor `.bacz` results.
+r"""Tab-separated (TSV) writers and multi-file exporter for kaptor `.bacz` results.
 
 Each kaptor result container has a matching `TsvWriter` subclass:
 
@@ -10,10 +10,10 @@ Each kaptor result container has a matching `TsvWriter` subclass:
 - [`LocusAssembliesTsvWriter`][kaptor.tsv.LocusAssembliesTsvWriter]: locus assembly tables (`loci`,
   `unitigs`, or `links`) for [`LocusAssemblies`][kaptor.assemble.LocusAssemblies].
 - [`DatabasesTsvWriter`][kaptor.tsv.DatabasesTsvWriter]: reference database tables (`databases` or
-  `loci`) for [`Databases`][kaptor.db.Databases].
+  `loci`) for [`Databases`][kaptor.db.models.Databases].
 - [`KaptorTsv`][kaptor.tsv.KaptorTsv]: auto-detects `.bacz` types, combines one or more matching
   `.bacz` files (or piped `stdin`) under one header, and writes plain, compressed, or `stdout`
-  TSV/CSV output.
+  TSV output.
 
 Examples:
     Serialize locus calls directly to TSV bytes with a selected column subset:
@@ -38,7 +38,6 @@ from pathlib import Path
 from typing import IO, Any, ClassVar, Never, final
 
 import numpy as np
-from baclib.io.auto import BioIO
 from baclib.io.bacz import BaczReader
 from baclib.io.tsv import TsvWriter
 from baclib.seq.assembly import ContigEdge, ContigNode
@@ -46,7 +45,8 @@ from baclib.struct import Batch, View
 from baclib.types import Types
 
 from kaptor.assemble import LocusAssemblies, LocusAssembly
-from kaptor.db import Database, Databases
+from kaptor.db.models import Database, Databases
+from kaptor.events import StepEvent
 from kaptor.pipeline import ReadIngestor
 from kaptor.screen import ScreenHit, ScreenHits
 from kaptor.typing import GeneState, LocusCall, LocusCalls, TypingProblem
@@ -307,7 +307,7 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
         n1 = int(batch.node_offsets[-1]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         u_lens = batch.contig_lengths[n0:n1] if n1 > n0 else Types.EMPTY_I32
         u_depths = batch.depths[n0:n1] if n1 > n0 else Types.EMPTY_F32
-        u_gc = batch.gc_contents if n1 > n0 else Types.EMPTY_F32
+        u_gc = batch.gc_contents() if n1 > n0 else Types.EMPTY_F32
         circ_u = batch.is_circular_nodes if n1 > n0 else Types.EMPTY_BOOL
         tip_u = (
             ContigNode.IS_TIP.extract_array(batch.active_node_types) != np.uint32(0) if n1 > n0 else Types.EMPTY_BOOL
@@ -391,7 +391,7 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
                 case "kmer_count":
                     out[name] = batch.kmer_counts[n0:n1] if has_nodes else Types.EMPTY_U32
                 case "gc":
-                    out[name] = batch.gc_contents if has_nodes else Types.EMPTY_F32
+                    out[name] = batch.gc_contents() if has_nodes else Types.EMPTY_F32
                 case "is_circular":
                     out[name] = batch.is_circular_nodes if has_nodes else Types.EMPTY_BOOL
                 case "is_tip":
@@ -444,7 +444,7 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
 
 
 class DatabasesTsvWriter(_MultiTableTsvWriter[Database, Databases]):
-    r"""TSV writer for reference [`Databases`][kaptor.db.Databases] archives (`databases` and `loci` tables).
+    r"""TSV writer for reference [`Databases`][kaptor.db.models.Databases] archives (`databases` and `loci` tables).
 
     Normalizes `id_threshold` to [0.0, 1.0] and names the primary database key column `db` so
     `databases` and `loci` join directly with [`LocusCallsTsvWriter`][kaptor.tsv.LocusCallsTsvWriter].
@@ -551,9 +551,7 @@ class DatabasesTsvWriter(_MultiTableTsvWriter[Database, Databases]):
 
 @final
 class KaptorTsv:
-    r"""Static auto-dispatching TSV/CSV exporter for one or more kaptor `.bacz` archives or `Batch` objects."""
-
-    _COMPRESSION_SUFFIXES: ClassVar[frozenset[str]] = frozenset({".gz", ".bgz", ".bz2", ".xz", ".zst"})
+    r"""Static auto-dispatching TSV exporter for one or more kaptor `.bacz` archives or `Batch` objects."""
 
     def __new__(cls, *_args: object, **_kwargs: object) -> Never:
         r"""Prevent instantiation of static exporter namespace."""
@@ -574,24 +572,6 @@ class KaptorTsv:
         if not parsed:
             raise ValueError("At least one column name is required when columns is specified.")
         return tuple(parsed)
-
-    @classmethod
-    def resolve_sep(cls, sep: bytes | str | None, dest: Any) -> bytes:
-        r"""Resolve the output delimiter bytes (explicit `--sep`, `,` for `.csv*`, else tab)."""
-        if sep is not None:
-            raw = sep.encode("utf-8") if isinstance(sep, str) else bytes(sep)
-            if raw == b"\\t":
-                raw = b"\t"
-            if not raw:
-                raise ValueError("sep must be a non-empty delimiter.")
-            return raw
-        if isinstance(dest, (str, Path)) and not ReadIngestor.is_stdout(dest):
-            suffixes = [s.lower() for s in Path(dest).suffixes]
-            while suffixes and suffixes[-1] in cls._COMPRESSION_SUFFIXES:
-                suffixes.pop()
-            if suffixes and suffixes[-1] == ".csv":
-                return b","
-        return b"\t"
 
     @staticmethod
     def writer_for(batch_cls: type[Any]) -> tuple[type[TsvWriter[Any, Any]], tuple[str, ...], str]:
@@ -623,19 +603,8 @@ class KaptorTsv:
     @staticmethod
     @contextmanager
     def _open_bacz_reader(source: Any) -> Generator[BaczReader]:
-        if isinstance(source, (bytes, bytearray, memoryview)):
-            with BaczReader.from_bytes(source) as rdr:
-                yield rdr
-            return
-        if isinstance(source, (str, Path)) and not ReadIngestor.is_stdin(source):
-            with BaczReader.from_file(Path(source)) as rdr:
-                yield rdr
-            return
-        with BioIO.open_stream(source) as stream:
-            if not BaczReader.sniff(stream.peek(8)):
-                raise ValueError("Expected a binary .bacz archive stream, got non-BACZ content.")
-            with BaczReader(stream) as rdr:
-                yield rdr
+        with ReadIngestor.open_bacz_reader(source) as rdr:
+            yield rdr
 
     @classmethod
     def _normalize_sources(
@@ -703,22 +672,21 @@ class KaptorTsv:
         table: str | None = None,
         columns: Sequence[str] | None = None,
         header: bool = True,
-        sep: bytes | str | None = None,
+        sep: bytes | str = b"\t",
         na_rep: bytes | str = b"NA",
         float_precision: int = 6,
         compression: str | None = None,
     ) -> dict[str, Any]:
-        r"""Export one or more homogeneous `.bacz` archives or `Batch` objects to TSV/CSV or stdout (`-`).
+        r"""Export one or more homogeneous `.bacz` archives or `Batch` objects to TSV or stdout (`-`).
 
         Streams Row Groups out of core across all inputs under a single header row while failing
         fast if multiple inputs contain incompatible `.bacz` batch types.
         """
-        t0 = time.perf_counter()
+        t0, wait0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
         items = cls._normalize_sources(sources)
         input_labels = [cls._source_label(item) for item in items]
         parsed_cols = cls.parse_columns(columns)
         eff_dest: str | Path | IO[bytes] | BufferedIOBase | RawIOBase = "-" if ReadIngestor.is_stdout(dest) else dest
-        eff_sep = cls.resolve_sep(sep, eff_dest)
         expected_cls = cls._preflight_batch_types(items)
 
         first_batch_cls: type[Batch[Any]] | None = None
@@ -750,7 +718,7 @@ class KaptorTsv:
                 writer_kwargs: dict[str, Any] = {
                     "columns": parsed_cols,
                     "header": header,
-                    "sep": eff_sep,
+                    "sep": sep,
                     "na_rep": na_rep,
                     "float_precision": float_precision,
                 }
@@ -767,31 +735,41 @@ class KaptorTsv:
             assert writer is not None
             return writer
 
+        progress_scope = (
+            StepEvent.progress("export", total=len(items), unit="files", streaming_stdin=ReadIngestor.has_stdin(items))
+            if len(items) > 1
+            else StepEvent._NOOP
+        )
         try:
-            for item, label in zip(items, input_labels, strict=True):
-                if isinstance(item, Batch):
-                    w = _ensure_writer(type(item), label)
-                    if writer_cls is TsvWriter and parsed_cols is None and sample is None:
-                        sample = item[:1] if len(item) > 0 else item
-                    n_bytes += w.write(item)
-                    wrote_header_batch = True
-                    continue
-                with cls._open_bacz_reader(item) as rdr:
-                    w = _ensure_writer(rdr.batch_type, label)
-                    need_sample = writer_cls is TsvWriter and parsed_cols is None and sample is None
-                    wrote_cur = False
-                    for chunk in rdr.iter_batches(batch_size=None):
-                        if need_sample and sample is None:
-                            sample = chunk[:1] if len(chunk) > 0 else chunk
-                        wrote_cur = True
+            with progress_scope as bar:
+                for item, label in zip(items, input_labels, strict=True):
+                    if isinstance(item, Batch):
+                        w = _ensure_writer(type(item), label)
+                        if writer_cls is TsvWriter and parsed_cols is None and sample is None:
+                            sample = item[:1] if len(item) > 0 else item
+                        n_bytes += w.write(item)
                         wrote_header_batch = True
-                        n_bytes += w.write(chunk)
-                    if not wrote_cur and not wrote_header_batch:
-                        empty_batch = rdr.load(limit=0)
-                        if need_sample:
-                            sample = empty_batch
-                        n_bytes += w.write(empty_batch)
-                        wrote_header_batch = True
+                        if bar.enabled:
+                            bar.update(advance=1)
+                        continue
+                    with cls._open_bacz_reader(item) as rdr:
+                        w = _ensure_writer(rdr.batch_type, label)
+                        need_sample = writer_cls is TsvWriter and parsed_cols is None and sample is None
+                        wrote_cur = False
+                        for chunk in rdr.iter_batches(batch_size=None):
+                            if need_sample and sample is None:
+                                sample = chunk[:1] if len(chunk) > 0 else chunk
+                            wrote_cur = True
+                            wrote_header_batch = True
+                            n_bytes += w.write(chunk)
+                        if not wrote_cur and not wrote_header_batch:
+                            empty_batch = rdr.load(limit=0)
+                            if need_sample:
+                                sample = empty_batch
+                            n_bytes += w.write(empty_batch)
+                            wrote_header_batch = True
+                    if bar.enabled:
+                        bar.update(advance=1)
         finally:
             if writer is not None:
                 writer.close()
@@ -806,5 +784,5 @@ class KaptorTsv:
             "output": str(eff_dest) if isinstance(eff_dest, (str, Path)) else "<stream>",
             "columns": resolved_cols,
             "bytes_written": int(n_bytes),
-            "elapsed_s": round(time.perf_counter() - t0, 6),
+            "elapsed_s": ReadIngestor.active_elapsed_s(t0, wait0=wait0),
         }

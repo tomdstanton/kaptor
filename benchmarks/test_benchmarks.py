@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from kaptor.assemble import LocusAssembler
-from kaptor.db import Databases
+from kaptor.db.models import Databases
 from kaptor.screen import ReadScreener
 from kaptor.typing import LocusTyper
 from tests.conftest import make_dna, simulate_paired_reads
