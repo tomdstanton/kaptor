@@ -13,7 +13,7 @@ import numpy as np
 from baclib.coloring import EquivalenceClasses
 from baclib.hashing import UInt64Index
 from baclib.math.decomposition import Deconvolver
-from baclib.pipeline import Pipeline
+from baclib.pipeline import Tool
 from baclib.seq.kmers.seeds import Pseudoaligner, Seeds
 from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.models import Reads
@@ -56,22 +56,20 @@ class ScreenHit(View["ScreenHits"]):
         unique_reads: float = 0.0,
         exclusive_reads: float = 0.0,
     ) -> None:
-        s1 = ScreenHits._scalar_bytes
-        self._bind_batch(
-            ScreenHits(
-                samples=s1(sample),
-                db_keywords=s1(db_keyword),
-                db_taxa=np.array([int(db_taxon)], dtype=np.uint32),
-                locus_indices=np.array([int(locus_index)], dtype=np.int32),
-                loci=s1(locus),
-                types=s1(type_name),
-                rates=np.array([float(rate)], dtype=np.float64),
-                proportions=np.array([float(proportion)], dtype=np.float64),
-                assigned_reads=np.array([float(assigned_reads)], dtype=np.float64),
-                unique_reads=np.array([float(unique_reads)], dtype=np.float64),
-                exclusive_reads=np.array([float(exclusive_reads)], dtype=np.float64),
-            ),
-            0,
+        self._bind_row(
+            samples=bytes(sample),
+            db_keywords=bytes(db_keyword),
+            db_taxa=int(db_taxon),
+            locus_indices=int(locus_index),
+            loci=bytes(locus),
+            types=bytes(type_name),
+            rates=float(rate),
+            proportions=float(proportion),
+            assigned_reads=float(assigned_reads),
+            unique_reads=float(unique_reads),
+            exclusive_reads=float(exclusive_reads),
+            reads=Reads.empty(),
+            query_meta=np.zeros(2, dtype=np.int64),
         )
 
 
@@ -100,11 +98,6 @@ class ScreenHits(Batch[ScreenHit]):
     reads: Reads = field(default_factory=Reads.empty)
     query_meta: Types.Int64Array = field(default_factory=lambda: np.zeros(2, dtype=np.int64))
 
-    @staticmethod
-    def _scalar_bytes(val: bytes | str) -> Types.BytesArray:
-        raw = val.encode("utf-8") if isinstance(val, str) else bytes(val)
-        return np.array([raw], dtype=f"|S{max(len(raw), 1)}")
-
     @property
     def n_queries(self) -> int:
         r"""Total number of read templates evaluated during candidate screening."""
@@ -121,12 +114,13 @@ class ScreenHits(Batch[ScreenHit]):
         return self.locus_indices
 
 
-class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
+class ReadScreener(Tool[tuple[Reads, Databases], ScreenHits]):
     r"""Fast seed-based candidate-locus screener across all active databases.
 
     Matches read seeds against every reference locus in [`Databases`][kaptor.db.models.Databases],
     shortlists active candidates across single-isolate or mixed samples, and prunes off-target
-    long reads that lack candidate seed matches before locus typing.
+    long reads that lack candidate seed matches before locus typing. Derives the sample label from
+    `reads.run_names[0]` so `ReadScreener().bind_targets(dbs)` composes natively with `|`.
 
     Attributes:
         pseudoaligner: Configured `Pseudoaligner` matching read seeds against `Databases.colored_seeds`.
@@ -156,7 +150,7 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
 
         dbs = DatabaseManager.resolve()
         reads = BioIO.read("sieved.bacz", Reads)
-        hits = ReadScreener()(reads, dbs, sample="isolate_01")
+        hits = ReadScreener()(reads, dbs)
         assert len(hits) > 0
         ```
     """
@@ -174,11 +168,11 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
     long_min_seed_hits: int | None = None
 
     @staticmethod
-    def _pack_bytes(items: list[bytes]) -> Types.BytesArray:
-        if not items:
-            return Types.EMPTY_BYTES
-        arr = np.array(items, dtype="S")
-        return arr.astype("|S1") if arr.dtype.itemsize == 0 else arr
+    def sample_from_reads(reads: Reads) -> bytes:
+        r"""Resolve the primary sample identifier from `reads.run_names[0]`, defaulting to `b"sample"`."""
+        if len(reads.run_names) > 0 and len(first := bytes(reads.run_names[0])) > 0:
+            return first
+        return b"sample"
 
     def _resolved_long_min_seed_hits(self, dbs: Databases) -> int:
         if self.long_min_seed_hits is not None:
@@ -289,15 +283,9 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
             query_meta=q_meta,
         )
 
-    def __call__(
-        self,
-        reads: Reads,
-        dbs: Databases,
-        *,
-        sample: bytes | str = b"sample",
-    ) -> ScreenHits:
+    def __call__(self, reads: Reads, dbs: Databases, /) -> ScreenHits:
         r"""Screen an in-memory `Reads` batch against `dbs` and embed `reads` into [`ScreenHits`][kaptor.screen.ScreenHits]."""
-        sample_b = sample.encode("utf-8") if isinstance(sample, str) else bytes(sample)
+        sample_b = self.sample_from_reads(reads)
         if len(reads) == 0 or len(dbs.active_loci) == 0:
             return ScreenHits(reads=reads)
         q_seeds = dbs.seeder(reads)
@@ -309,11 +297,13 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         chunks: Iterable[Reads],
         dbs: Databases,
         *,
-        sample: bytes | str = b"sample",
+        sample: bytes | str | None = None,
         keep_reads: bool = True,
     ) -> ScreenHits:
         r"""Stream `Reads` chunks through `Pseudoaligner` and coalesce `EquivalenceClasses` out-of-core."""
-        sample_b = sample.encode("utf-8") if isinstance(sample, str) else bytes(sample)
+        sample_b: bytes | None = (
+            None if sample is None else (sample.encode("utf-8") if isinstance(sample, str) else bytes(sample))
+        )
         if len(dbs.active_loci) == 0:
             return ScreenHits.empty()
         seeder = dbs.seeder
@@ -324,6 +314,8 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         for chunk in chunks:
             if len(chunk) == 0:
                 continue
+            if sample_b is None:
+                sample_b = self.sample_from_reads(chunk)
             q_s = seeder(chunk)
             ecs.append(self._effective_pseudoaligner(chunk, dbs)(q_s, colored))
             if keep_reads:
@@ -340,4 +332,10 @@ class ReadScreener(Pipeline[tuple[Reads, Databases], ScreenHits]):
         merged_seeds = (
             None if not seed_chunks else (seed_chunks[0] if len(seed_chunks) == 1 else Seeds.concat(seed_chunks))
         )
-        return self._select_candidates(merged_ec, dbs, sample=sample_b, reads=sieved, q_seeds=merged_seeds)
+        return self._select_candidates(
+            merged_ec,
+            dbs,
+            sample=b"sample" if sample_b is None else sample_b,
+            reads=sieved,
+            q_seeds=merged_seeds,
+        )

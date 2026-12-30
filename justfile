@@ -19,8 +19,8 @@ lint:
     .venv/bin/ty check src tests scripts benchmarks
 
 # Enforce LOC budgets, zero-byte `__init__.py`, and `ast-grep` structural AST rules
-arch:
-    .venv/bin/python scripts/check_architecture.py
+arch *ARGS:
+    .venv/bin/clio scripts/check_architecture.py:check_architecture {{ARGS}}
 
 # Strict documentation build check (`zensical build --clean --strict`)
 docs-check:
@@ -34,9 +34,13 @@ docs-serve:
 test *ARGS:
     .venv/bin/python -m pytest {{ARGS}}
 
-# Run pytest-benchmark suite
+# Run pytest-benchmark suite and refresh docs/assets/benchmarks/ TSV + JSON + showcase assets
 bench *ARGS:
-    .venv/bin/python -m pytest -n 0 benchmarks/test_benchmarks.py --benchmark-only {{ARGS}}
+    .venv/bin/clio benchmarks.suite:BenchmarkSuite.run {{ARGS}}
+
+# Select circular ground-truth genomes and build tests/data/sim/truth.bacz (requires `uv sync --group sim`)
+truth *ARGS:
+    .venv/bin/clio benchmarks.truth:TruthCorpusBuilder {{ARGS}}
 
 # Full local CI verification gate
 ci: lint arch docs-check test

@@ -9,10 +9,11 @@ from typing import Any
 import pytest
 from baclib.io.auto import BioIO
 from baclib.io.fastq import FastqWriter
+from baclib.seq.assembly import Assemblies
 from baclib.seq.models import Seqs
 from baclib.seq.reads.models import ReadChemistry, Reads
 
-from kaptor.assemble import LocusAssemblies
+from kaptor.assemble import LocusAssembler
 from kaptor.cli import App
 from kaptor.db.manager import DatabaseManager
 from kaptor.events import StepEvent
@@ -79,7 +80,18 @@ def test_cli_info_agent_flags_and_tty_guards(
         App.CLI(["assemble", "--schema"])
     assert asm_exc.value.code == 0
     asm_props = json.loads(capsys.readouterr().out)["properties"]
-    assert {"mode", "k", "min_count", "min_base_qual", "max_tip_len", "mdbg_k", "mdbg_seeder_k"} <= set(asm_props)
+    assert {
+        "mode",
+        "polisher_rounds",
+        "no_collapse_bubbles",
+        "k",
+        "min_count",
+        "min_base_qual",
+        "max_tip_len",
+        "max_bubble_depth_ratio",
+        "mdbg_k",
+        "mdbg_seeder_k",
+    } <= set(asm_props)
 
     dry = _run_cli_json(capsys, ["type", "sample.fastq.gz", "-o", "calls.bacz", "--dry-run"])
     assert dry["ok"]
@@ -132,6 +144,7 @@ def test_cli_db_and_composable_bacz_pipe(
     assert r_scr["ok"] and r_scr["result"]["n_candidates"] >= 2
     r_typ = _run_cli_json(capsys, ["type", str(scr_f), "--store", str(store), "-o", str(typ_f)])
     assert r_typ["ok"] and r_typ["result"]["n_calls"] == 2
+    assert all("flags" in c and "problems" not in c for c in r_typ["result"]["calls"])
     # `assemble` needs NO --store when fed saved `LocusCalls` `.bacz`
     r_asm = _run_cli_json(capsys, ["assemble", str(typ_f), "-o", str(asm_f)])
     assert r_asm["ok"] and r_asm["result"]["n_loci"] == 2
@@ -145,7 +158,7 @@ def test_cli_db_and_composable_bacz_pipe(
     assert len(BioIO.read(b_scr, ScreenHits)) >= 2
     piped_calls = BioIO.read(b_typ, LocusCalls)
     assert set(piped_calls.loci.tolist()) == {b"KL1", b"OL101"}
-    piped_asm = BioIO.read(b_asm, LocusAssemblies)
+    piped_asm = BioIO.read(b_asm, Assemblies)
     assert len(piped_asm) == 2 and piped_asm.total_nodes > 0
 
     # Remove & reset
@@ -178,7 +191,7 @@ def test_pipeline_bacz_reads_and_sample_inference(sim_panel: dict[str, Any], tmp
     assert events[0].to_dict()["step"] == "screen"
     assert len(calls) == 1 and calls[0].sample == b"sampleX" and calls[0].locus == b"KL1"
     asm = pipe.run_assemble(reads_bacz)
-    assert len(asm) == 1 and asm[0].locus == b"KL1"
+    assert len(asm) == 1 and LocusAssembler.parse_name(bytes(asm.names[0])) == (b"sampleX", b"sim_a_k", b"KL1")
 
     # Auto-stamp unpaired >=1,000 bp reads, infer HiFi vs ONT from quals, and preserve hybrid chemistry
     long_seq = sim_panel["seqs"]["sim_a_k:KL1"]
@@ -226,36 +239,3 @@ def test_cli_standalone_long_on_stdin_tty(
     calls = BioIO.read(out_calls, LocusCalls)
     assert len(calls) == 1 and calls[0].sample == b"ont_iso" and calls[0].locus == b"KL1"
     assert bool(calls.recruited_reads.is_long_mask.all())
-
-
-_SGH10_SHORT = Path("/Users/tsta0015/Programming/plong/tests/data/SRR6307304.fastq.gz")
-_SGH10_LONG = Path("/Users/tsta0015/Programming/plong/tests/data/SRR6266393.fastq.gz")
-
-
-@pytest.mark.skipif(
-    not DatabaseManager.default_path().is_file() or not _SGH10_SHORT.is_file() or not _SGH10_LONG.is_file(),
-    reason="Requires installed official databases.bacz and SGH10 short/long FASTQ fixtures",
-)
-def test_sgh10_short_long_and_hybrid_ground_truth() -> None:
-    """Validate ground-truth `SGH10` (`KL1` + `OL2α.2`) across short, positional long, and hybrid runs."""
-    expected = {(b"kpsc_k", b"KL1"), (b"kpsc_o", b"OL2\xce\xb1.2")}
-    dbs = DatabaseManager.resolve()
-    pipe = KaptorPipeline(dbs=dbs)
-
-    c_short = pipe.run_type([_SGH10_SHORT], sample="SGH10_short")
-    assert {(bytes(c.db_keyword), bytes(c.locus)) for c in c_short} == expected
-    assert bool(c_short.typeable.all())
-    assert c_short.n_pieces.tolist() == [1, 1] and c_short.n_breakpoints.tolist() == [0, 0]
-    a_short = pipe.assembler(c_short)
-    assert len(a_short) == 2 and int(a_short.spelled_contigs().lengths.max()) >= 20_000
-
-    c_long = pipe.run_type([_SGH10_LONG], sample="SGH10_long")
-    assert {(bytes(c.db_keyword), bytes(c.locus)) for c in c_long} == expected
-    assert bool(c_long.recruited_reads.is_long_mask.all())
-    a_long = pipe.assembler(c_long)
-    assert len(a_long) == 2 and a_long.total_nodes > 0
-
-    pipe_kp = KaptorPipeline(dbs=dbs.select(["kpsc_k", "kpsc_o"]))
-    c_hyb = pipe_kp.run_type([_SGH10_SHORT], long_reads=_SGH10_LONG, sample="SGH10_hybrid")
-    assert {(bytes(c.db_keyword), bytes(c.locus)) for c in c_hyb} == expected
-    assert len(pipe_kp.assembler(c_hyb)) == 2

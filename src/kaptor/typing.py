@@ -8,12 +8,12 @@ for optional downstream [`LocusAssembler`][kaptor.assemble.LocusAssembler] assem
 
 from dataclasses import field
 from enum import IntEnum, IntFlag, auto
-from typing import Any, ClassVar, Literal, Never, final
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 from baclib.interval import Intervals
 from baclib.math.decomposition import Deconvolver
-from baclib.pipeline import Pipeline
+from baclib.pipeline import Tool
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.align.pairwise import PairwiseAligner
 from baclib.seq.alphabet import GeneticCode
@@ -38,7 +38,7 @@ class GeneState(IntEnum):
 
 
 class TypingProblem(IntFlag):
-    r"""Symbolic bitflags describing structural or sequence issues on a locus call."""
+    r"""Bitflags describing structural or sequence issues on a locus call."""
 
     NONE = 0
     FRAGMENTED = auto()
@@ -47,39 +47,6 @@ class TypingProblem(IntFlag):
     NOVEL_GENES = auto()
     TRUNCATED_GENES = auto()
     BREAKPOINTS = auto()
-
-
-@final
-class ProblemFormat:
-    r"""Static formatter mapping [`TypingProblem`][kaptor.typing.TypingProblem] bitmasks to compact ASCII codes."""
-
-    FLAG_SYMBOLS: ClassVar[tuple[tuple[int, bytes], ...]] = (
-        (int(TypingProblem.FRAGMENTED), b"?"),
-        (int(TypingProblem.MISSING_GENES), b"-"),
-        (int(TypingProblem.UNEXPECTED_GENES), b"+"),
-        (int(TypingProblem.NOVEL_GENES), b"*"),
-        (int(TypingProblem.TRUNCATED_GENES), b"!"),
-        (int(TypingProblem.BREAKPOINTS), b"~"),
-    )
-
-    def __new__(cls, *_args: object, **_kwargs: object) -> Never:
-        r"""Reject instantiation of this static namespace."""
-        raise TypeError("ProblemFormat is a static namespace and cannot be instantiated.")
-
-    @classmethod
-    def to_symbols(cls, mask: int | TypingProblem, n_pieces: int | None = None) -> bytes:
-        r"""Render a `TypingProblem` bitmask into symbolic ASCII bytes (`?`, `-`, `+`, `*`, `!`, `~`)."""
-        val = int(mask)
-        if val == 0:
-            return b""
-        parts: list[bytes] = []
-        for flag, sym in cls.FLAG_SYMBOLS:
-            if val & flag:
-                if flag == int(TypingProblem.FRAGMENTED) and n_pieces is not None and n_pieces > 1:
-                    parts.append(b"?%d" % int(n_pieces))
-                else:
-                    parts.append(sym)
-        return b"".join(parts)
 
 
 class GeneCall(View["GeneCalls"]):
@@ -111,21 +78,16 @@ class GeneCall(View["GeneCalls"]):
         retained_fraction: float = 0.0,
         lof_fraction: float = 0.0,
     ) -> None:
-        gid = bytes(gene_id)
-        cls_b = bytes(gene_cluster)
-        self._bind_batch(
-            GeneCalls(
-                gene_ids=np.array([gid], dtype=f"|S{max(len(gid), 1)}"),
-                gene_clusters=np.array([cls_b], dtype=f"|S{max(len(cls_b), 1)}"),
-                gene_positions=np.array([int(gene_position)], dtype=np.uint16),
-                states=np.array([int(state)], dtype=np.uint8),
-                mean_depths=np.array([float(mean_depth)], dtype=np.float32),
-                breadths=np.array([float(breadth)], dtype=np.float32),
-                protein_identities=np.array([float(protein_identity)], dtype=np.float32),
-                retained_fractions=np.array([float(retained_fraction)], dtype=np.float32),
-                lof_fractions=np.array([float(lof_fraction)], dtype=np.float32),
-            ),
-            0,
+        self._bind_row(
+            gene_ids=bytes(gene_id),
+            gene_clusters=bytes(gene_cluster),
+            gene_positions=int(gene_position),
+            states=int(state),
+            mean_depths=float(mean_depth),
+            breadths=float(breadth),
+            protein_identities=float(protein_identity),
+            retained_fractions=float(retained_fraction),
+            lof_fractions=float(lof_fraction),
         )
 
 
@@ -162,7 +124,6 @@ class LocusCall(View["LocusCalls"]):
     type_name: Column[bytes] = Column("types", bytes)
     typeable: Column[bool] = Column("typeable", bool)
     problem: Column[TypingProblem] = Column("problems", lambda v: TypingProblem(int(v)))
-    problem_symbols: Column[bytes] = Column("problem_symbols", bytes)
     n_pieces: Column[int] = Column("n_pieces", int)
     n_breakpoints: Column[int] = Column("n_breakpoints", int)
     depth: Column[float] = Column("depths", float)
@@ -207,22 +168,19 @@ class LocusCall(View["LocusCalls"]):
         gene_calls: GeneCalls | None = None,
     ) -> None:
         gc = GeneCalls.empty() if gene_calls is None else gene_calls
-        s1 = LocusCalls._scalar_bytes
-        syms = ProblemFormat.to_symbols(problem, n_pieces=n_pieces)
         self._bind_batch(
             LocusCalls(
-                samples=s1(sample),
-                db_keywords=s1(db_keyword),
-                db_names=s1(db_name),
-                db_versions=s1(db_version),
-                db_organisms=s1(db_organism),
+                samples=np.array([bytes(sample)], dtype="S"),
+                db_keywords=np.array([bytes(db_keyword)], dtype="S"),
+                db_names=np.array([bytes(db_name)], dtype="S"),
+                db_versions=np.array([bytes(db_version)], dtype="S"),
+                db_organisms=np.array([bytes(db_organism)], dtype="S"),
                 db_taxa=np.array([int(db_taxon)], dtype=np.uint32),
                 locus_indices=np.array([int(locus_index)], dtype=np.int32),
-                loci=s1(locus),
-                types=s1(type_name),
+                loci=np.array([bytes(locus)], dtype="S"),
+                types=np.array([bytes(type_name)], dtype="S"),
                 typeable=np.array([bool(typeable)], dtype=np.bool_),
                 problems=np.array([int(problem)], dtype=np.uint8),
-                problem_symbols=s1(syms),
                 n_pieces=np.array([int(n_pieces)], dtype=np.uint16),
                 n_breakpoints=np.array([int(n_breakpoints)], dtype=np.uint16),
                 depths=np.array([float(depth)], dtype=np.float32),
@@ -283,7 +241,6 @@ class LocusCalls(RaggedBatch[LocusCall]):
     types: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
     typeable: Types.BoolArray = field(default_factory=lambda: Types.EMPTY_BOOL)
     problems: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
-    problem_symbols: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
     n_pieces: Types.UInt16Array = field(default_factory=lambda: Types.EMPTY_U16)
     n_breakpoints: Types.UInt16Array = field(default_factory=lambda: Types.EMPTY_U16)
     depths: Types.Float32Array = field(default_factory=lambda: Types.EMPTY_F32)
@@ -305,11 +262,6 @@ class LocusCalls(RaggedBatch[LocusCall]):
     recruited_offsets: Types.Int32Array = field(default_factory=lambda: Types.EMPTY_I32)
     recruited_lengths: Types.Int32Array = field(default_factory=lambda: Types.EMPTY_I32)
 
-    @staticmethod
-    def _scalar_bytes(val: bytes | str) -> Types.BytesArray:
-        raw = val.encode("utf-8") if isinstance(val, str) else bytes(val)
-        return np.array([raw], dtype=f"|S{max(len(raw), 1)}")
-
     def reads_for_call(self, call_index: int) -> Reads:
         r"""Return the zero-copy recruited template+mate `Reads` slice belonging to `self[call_index]`."""
         if len(self.recruited_reads) == 0 or len(self.recruited_locus_indices) == 0:
@@ -324,13 +276,14 @@ class LocusCalls(RaggedBatch[LocusCall]):
         return Reads.empty() if ln <= 0 else self.recruited_reads[off : off + ln]
 
 
-class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
+class LocusTyper(Tool[tuple[Reads | ScreenHits, Databases], LocusCalls]):
     r"""Multi-database read locus typer and mixed-strain abundance estimator.
 
-    Maps reads against shortlisted candidate loci, resolves shared flanking reads to estimate each
-    locus's depth and relative proportion, evaluates gene coverage, operon linkage, breakpoints,
-    and protein sequence integrity, and collects the matching reads onto
-    [`LocusCalls`][kaptor.typing.LocusCalls].
+    Accepts either raw/sieved `Reads` or pre-shortlisted [`ScreenHits`][kaptor.screen.ScreenHits]
+    paired with [`Databases`][kaptor.db.models.Databases], resolves shared flanking reads to
+    estimate each locus's depth and relative proportion, evaluates gene coverage, operon linkage,
+    breakpoints, and protein sequence integrity, and collects matching reads onto
+    [`LocusCalls`][kaptor.typing.LocusCalls] for downstream `LocusAssembler` assembly.
 
     Attributes:
         screener: [`ReadScreener`][kaptor.screen.ReadScreener] that shortlists candidate loci.
@@ -340,20 +293,14 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         min_depth: Minimum depth required to count a coding position as covered.
         min_gene_breadth: Minimum fraction of a gene covered to mark it present.
         min_completeness: Minimum fraction of expected genes required for a `Typeable` call.
-        truncation_threshold: Minimum retained protein length fraction before flagging `!`.
-        allow_below_threshold: Whether calls with novel (`*`) expected genes remain `Typeable`.
+        truncation_threshold: Minimum retained protein length fraction before flagging `TRUNCATED_GENES`.
+        allow_below_threshold: Whether calls with `NOVEL_GENES` expected genes remain `Typeable`.
         recruit_min_weight: Minimum read assignment weight to keep a read for locus assembly.
         error_model: Platform `ErrorModel`, `"empirical"` (fits `ErrorModel.from_alignments` on
             single-platform runs and uses per-read `"auto"` on hybrid runs), `"auto"`, or `None`.
 
-    References:
-        - Wyres, K. L., et al. (2016). Identification of Klebsiella capsule synthesis loci from
-          whole genome data. *Microbial Genomics*, 2(12), e000102.
-        - Lam, M. M. C., et al. (2022). Kaptive 2.0: updated capsule and lipopolysaccharide locus
-          typing for the Klebsiella pneumoniae species complex. *Microbial Genomics*, 8(3), 000800.
-
     Examples:
-        Type reads directly from saved [`ScreenHits`][kaptor.screen.ScreenHits] against installed databases:
+        Type reads directly from saved [`ScreenHits`][kaptor.screen.ScreenHits] via `BoundTool`:
 
         ```python
         from baclib.io.auto import BioIO
@@ -363,7 +310,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
 
         dbs = DatabaseManager.resolve()
         hits = BioIO.read("screen.bacz", ScreenHits)
-        calls = LocusTyper().type_screened(hits, dbs)
+        calls = LocusTyper().bind_targets(dbs)(hits)
         assert len(calls) > 0
         ```
     """
@@ -376,6 +323,8 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
     _BREAKPOINT_CLIP_FRACTION: ClassVar[float] = 0.50
     _SHADOW_COMPLETE_FLOOR: ClassVar[float] = 0.90
     _SHADOW_AA_IDENTITY: ClassVar[float] = 60.0
+    _RECRUIT_RESCUE_SHORT_IDENTITY: ClassVar[float] = 0.94
+    _RECRUIT_RESCUE_LONG_IDENTITY: ClassVar[float] = 0.82
 
     screener: ReadScreener = ReadScreener()
     mapper: ReadMapper = ReadMapper(
@@ -393,6 +342,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
     truncation_threshold: float = 0.95
     allow_below_threshold: bool = False
     recruit_min_weight: float = 0.05
+    recruit_tie_ratio: float = 0.95
     error_model: ErrorModel | Literal["auto", "empirical"] | None = "empirical"
 
     @staticmethod
@@ -409,35 +359,38 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         )
         return reads.replace(infos=np.where(unk_mask, reads.infos | chem_bits, reads.infos))
 
-    @staticmethod
-    def _pack_bytes(items: list[bytes]) -> Types.BytesArray:
-        if not items:
-            return Types.EMPTY_BYTES
-        arr = np.array(items, dtype="S")
-        return arr.astype("|S1") if arr.dtype.itemsize == 0 else arr
-
     def _prune_homologous_shadows(
         self,
-        retained_evals: list[dict[str, Any]],
+        surv_idx: Types.Int32Array,
+        cand_db_idx: Types.Int32Array,
+        cand_comp: Types.Float32Array,
+        cand_rates: Types.Float64Array,
+        cand_g_off: Types.Int32Array,
+        cand_g_len: Types.Int32Array,
+        found_genes: Types.BoolArray,
         cand_loci: Loci,
-    ) -> list[dict[str, Any]]:
-        by_db: dict[int, list[dict[str, Any]]] = {}
-        for ev in retained_evals:
-            by_db.setdefault(ev["db_idx"], []).append(ev)
-        kept: list[dict[str, Any]] = []
-        for group in by_db.values():
-            if len(group) == 1:
-                kept.extend(group)
+    ) -> Types.Int32Array:
+        if len(surv_idx) <= 1:
+            return surv_idx
+        kept_list: list[int] = []
+        for db_i in np.unique(cand_db_idx[surv_idx]).tolist():
+            grp = surv_idx[cand_db_idx[surv_idx] == db_i]
+            if len(grp) == 1:
+                kept_list.append(int(grp[0]))
                 continue
-            ordered = sorted(group, key=lambda e: (-e["completeness"], -e["rate"]))
-            accepted: list[dict[str, Any]] = []
+            ord_grp = grp[np.lexsort((-cand_rates[grp], -cand_comp[grp]))]
+            accepted: list[int] = []
             acc_prot_idx: list[int] = []
-            for ev in ordered:
-                q_idx = [ev["g_off"] + j for j in range(ev["g_len"]) if bool(ev["found_mask"][j])]
+            for idx_i in ord_grp.tolist():
+                off_i = int(cand_g_off[idx_i])
+                len_i = int(cand_g_len[idx_i])
+                q_idx = [off_i + j for j in range(len_i) if bool(found_genes[off_i + j])]
                 has_dom = any(
-                    a["completeness"] >= self._SHADOW_COMPLETE_FLOOR and a["rate"] > ev["rate"] for a in accepted
+                    float(cand_comp[a]) >= self._SHADOW_COMPLETE_FLOOR
+                    and float(cand_rates[a]) > float(cand_rates[idx_i])
+                    for a in accepted
                 )
-                if has_dom and ev["completeness"] < self._SHADOW_COMPLETE_FLOOR and q_idx and acc_prot_idx:
+                if has_dom and float(cand_comp[idx_i]) < self._SHADOW_COMPLETE_FLOOR and q_idx and acc_prot_idx:
                     q_seqs = cand_loci.translations[np.array(q_idx, dtype=np.int32)]
                     t_seqs = cand_loci.translations[np.array(acc_prot_idx, dtype=np.int32)]
                     n_q, n_t = len(q_seqs), len(t_seqs)
@@ -460,10 +413,10 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
                             best_id[qi] = pct
                     if bool(np.all(best_id >= self._SHADOW_AA_IDENTITY)):
                         continue
-                accepted.append(ev)
+                accepted.append(idx_i)
                 acc_prot_idx.extend(q_idx)
-            kept.extend(accepted)
-        return kept
+            kept_list.extend(accepted)
+        return np.array(kept_list, dtype=np.int32)
 
     def _compute_protein_metrics(
         self,
@@ -570,47 +523,35 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
 
         return pidents, retained, lof_fracs
 
-    def type_screened(
-        self,
-        screen: ScreenHits,
-        dbs: Databases,
-        *,
-        sample: bytes | str | None = None,
-    ) -> LocusCalls:
-        r"""Type loci directly from [`ScreenHits`][kaptor.screen.ScreenHits] without re-screening."""
-        if len(screen) == 0 or len(screen.reads) == 0 or len(dbs.active_loci) == 0:
+    def __call__(self, inputs: Reads | ScreenHits, dbs: Databases, /) -> LocusCalls:
+        r"""Screen (if needed), type, and deconvolve surface loci from `Reads` or `ScreenHits` against `dbs`."""
+        if len(dbs.active_loci) == 0:
             return LocusCalls.empty()
-        eff_sample = (
-            bytes(screen.samples[0])
-            if sample is None
-            else (sample.encode("utf-8") if isinstance(sample, str) else bytes(sample))
-        )
-        qmap = {bytes(name): i for i, name in enumerate(dbs.qualified_locus_names.tolist())}
-        resolved: list[int] = []
-        for i in range(len(screen)):
-            key = bytes(screen.db_keywords[i]) + b":" + bytes(screen.loci[i])
-            if (idx := qmap.get(key)) is not None:
-                resolved.append(idx)
-        if not resolved:
+        if isinstance(inputs, ScreenHits):
+            if len(inputs) == 0 or len(inputs.reads) == 0:
+                return LocusCalls.empty()
+            eff_sample = (
+                bytes(inputs.samples[0])
+                if len(inputs.samples) > 0 and len(bytes(inputs.samples[0])) > 0
+                else ReadScreener.sample_from_reads(inputs.reads)
+            )
+            qmap = {bytes(name): i for i, name in enumerate(dbs.qualified_locus_names.tolist())}
+            resolved: list[int] = []
+            for i in range(len(inputs)):
+                key = bytes(inputs.db_keywords[i]) + b":" + bytes(inputs.loci[i])
+                if (idx := qmap.get(key)) is not None:
+                    resolved.append(idx)
+            if not resolved:
+                return LocusCalls.empty()
+            cand_global = np.unique(np.array(resolved, dtype=np.int32))
+            return self._type_candidates(inputs.reads, dbs, cand_global, sample_b=eff_sample)
+        if len(inputs) == 0:
             return LocusCalls.empty()
-        cand_global = np.unique(np.array(resolved, dtype=np.int32))
-        return self._type_candidates(screen.reads, dbs, cand_global, sample_b=eff_sample)
-
-    def __call__(
-        self,
-        reads: Reads,
-        dbs: Databases,
-        *,
-        sample: bytes | str = b"sample",
-    ) -> LocusCalls:
-        r"""Screen, type, and deconvolve surface loci from `reads` against multi-scheme `dbs`."""
-        sample_b = sample.encode("utf-8") if isinstance(sample, str) else bytes(sample)
-        if len(reads) == 0 or len(dbs.active_loci) == 0:
-            return LocusCalls.empty()
-        screen = self.screener(reads, dbs, sample=sample_b)
+        sample_b = ReadScreener.sample_from_reads(inputs)
+        screen = self.screener(inputs, dbs)
         if len(screen.candidate_indices) == 0:
             return LocusCalls.empty()
-        return self._type_candidates(reads, dbs, screen.candidate_indices, sample_b=sample_b)
+        return self._type_candidates(screen.reads, dbs, screen.candidate_indices, sample_b=sample_b)
 
     def _type_candidates(
         self,
@@ -641,9 +582,11 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
         active_local = np.flatnonzero(deconv.rates > 0.0).astype(np.int32)
         if len(active_local) == 0:
             return LocusCalls.empty()
-        active_mappings = reweighted[reweighted.weights > 0.0]
+        active_mask = reweighted.weights > 0.0
+        active_mappings = reweighted[active_mask]
         if len(active_mappings) == 0:
             return LocusCalls.empty()
+        active_raw_w = raw_mappings.weights[active_mask]
 
         # Evaluate per-gene coverage, operon linkage, breakpoints, and protein integrity
         gene_locus_local = cand_loci.segment_ids
@@ -731,15 +674,36 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
                     linked_j_by_local[loc_i] = linked_j_by_local.get(loc_i, 0) + 1
 
         all_db_indices = dbs.locus_db_indices
-        evaluated: list[dict[str, Any]] = []
-        typeable_dbs: set[int] = set()
+        m = len(active_local)
+        cand_global_arr = cand_global[active_local].astype(np.int32)
+        cand_db_idx = all_db_indices[cand_global_arr].astype(np.int32)
+        cand_id_thresh = dbs.id_thresholds[cand_db_idx]
+        cand_rates = deconv.rates[active_local].astype(np.float64)
+        cand_assigned = deconv.assigned_counts[active_local].astype(np.float64)
+        cand_exclusive = deconv.exclusive_counts[active_local].astype(np.float64)
+        cand_g_off = cand_loci.offsets[active_local].astype(np.int32)
+        cand_g_len = cand_loci.lengths[active_local].astype(np.int32)
 
-        for loc_i in active_local.tolist():
-            g_global = int(cand_global[loc_i])
-            db_i = int(all_db_indices[g_global])
-            id_thresh = float(dbs.id_thresholds[db_i])
-            g_off = int(cand_loci.offsets[loc_i])
-            g_len = int(cand_loci.lengths[loc_i])
+        cand_comp = np.zeros(m, dtype=np.float32)
+        cand_pcov = np.zeros(m, dtype=np.float32)
+        cand_pident = np.zeros(m, dtype=np.float32)
+        cand_depths = np.zeros(m, dtype=np.float32)
+        cand_typeable = np.zeros(m, dtype=np.bool_)
+        cand_probs = np.zeros(m, dtype=np.uint8)
+        cand_n_pieces = np.ones(m, dtype=np.uint16)
+        cand_n_bp = np.zeros(m, dtype=np.uint16)
+        cand_found = np.zeros(m, dtype=np.uint16)
+        cand_total = cand_g_len.astype(np.uint16)
+        cand_linked = np.zeros(m, dtype=np.int32)
+
+        all_states = np.full(len(cand_loci.gene_intervals), int(GeneState.NORMAL), dtype=np.uint8)
+        found_genes = gene_cov.breadths >= self.min_gene_breadth
+
+        for i in range(m):
+            loc_i = int(active_local[i])
+            id_thresh = float(cand_id_thresh[i])
+            g_off = int(cand_g_off[i])
+            g_len = int(cand_g_len[i])
             g_slice = slice(g_off, g_off + g_len)
 
             g_depths = gene_cov.mean_depths[g_slice]
@@ -762,7 +726,7 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
             bp_frac = breakpoints.clip_fractions[bp_mask]
             n_bp = int(len(bp_pos))
 
-            found_mask = g_breadths >= self.min_gene_breadth
+            found_mask = found_genes[g_slice]
             n_found = int(np.count_nonzero(found_mask))
             completeness = float(n_found) / float(g_len) if g_len > 0 else 0.0
             tot_gene_bp = float(np.sum(g_lens_bp))
@@ -779,14 +743,14 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
             else:
                 locus_depth = float(locus_cov.mean_depths[loc_i])
 
-            states = np.full(g_len, int(GeneState.NORMAL), dtype=np.uint8)
+            st_slice = all_states[g_slice]
             for j in range(g_len):
                 br = float(g_breadths[j])
                 if br < self._PARTIAL_BREADTH_FLOOR:
-                    states[j] = int(GeneState.MISSING)
+                    st_slice[j] = int(GeneState.MISSING)
                     continue
                 if br < self.min_gene_breadth:
-                    states[j] = int(GeneState.PARTIAL)
+                    st_slice[j] = int(GeneState.PARTIAL)
                     continue
                 interior_bp = bool(
                     np.any(
@@ -801,12 +765,12 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
                     or interior_bp
                 )
                 if is_trunc:
-                    states[j] = int(GeneState.TRUNCATED)
+                    st_slice[j] = int(GeneState.TRUNCATED)
                 elif float(g_pident[j]) < id_thresh:
-                    states[j] = int(GeneState.NOVEL)
+                    st_slice[j] = int(GeneState.NOVEL)
 
-            has_novel = bool(np.any(states == int(GeneState.NOVEL)))
-            has_trunc = bool(np.any(states == int(GeneState.TRUNCATED)))
+            has_novel = bool(np.any(st_slice == int(GeneState.NOVEL)))
+            has_trunc = bool(np.any(st_slice == int(GeneState.TRUNCATED)))
             n_broken = broken_j_by_local.get(loc_i, 0) if locus_depth >= self._JUNCTION_MIN_LOCUS_DEPTH else 0
             n_pieces = 1 + n_broken
 
@@ -822,202 +786,194 @@ class LocusTyper(Pipeline[tuple[Reads, Databases], LocusCalls]):
             if n_bp > 0:
                 prob |= TypingProblem.BREAKPOINTS
 
-            pident = float(np.mean(g_pident[found_mask])) if n_found > 0 else 0.0
-            is_typeable = (completeness >= self.min_completeness) and (self.allow_below_threshold or not has_novel)
-            if is_typeable:
-                typeable_dbs.add(db_i)
+            cand_comp[i] = completeness
+            cand_pcov[i] = pcov
+            cand_pident[i] = float(np.mean(g_pident[found_mask])) if n_found > 0 else 0.0
+            cand_depths[i] = locus_depth
+            cand_typeable[i] = (completeness >= self.min_completeness) and (self.allow_below_threshold or not has_novel)
+            cand_probs[i] = int(prob)
+            cand_n_pieces[i] = n_pieces
+            cand_n_bp[i] = n_bp
+            cand_found[i] = n_found
+            cand_linked[i] = linked_j_by_local.get(loc_i, 0)
 
-            evaluated.append(
-                {
-                    "local_idx": loc_i,
-                    "global_idx": g_global,
-                    "db_idx": db_i,
-                    "id_thresh": id_thresh,
-                    "completeness": completeness,
-                    "pcov": pcov,
-                    "pident": pident,
-                    "depth": locus_depth,
-                    "rate": float(deconv.rates[loc_i]),
-                    "assigned": float(deconv.assigned_counts[loc_i]),
-                    "exclusive": float(deconv.exclusive_counts[loc_i]),
-                    "typeable": is_typeable,
-                    "prob": prob,
-                    "n_pieces": n_pieces,
-                    "n_bp": n_bp,
-                    "n_found": n_found,
-                    "n_total": g_len,
-                    "n_linked": linked_j_by_local.get(loc_i, 0),
-                    "g_off": g_off,
-                    "g_len": g_len,
-                    "found_mask": found_mask,
-                    "gene_calls": GeneCalls(
-                        gene_ids=cand_loci.genes.ids[g_slice],
-                        gene_clusters=cand_loci.gene_clusters[g_slice],
-                        gene_positions=cand_loci.gene_positions[g_slice],
-                        states=states,
-                        mean_depths=g_depths,
-                        breadths=g_breadths,
-                        protein_identities=g_pident,
-                        retained_fractions=g_ret,
-                        lof_fractions=g_lof,
-                    ),
-                }
-            )
-
-        # Cross-reactive flanking noise rejection vs genuine partial/novel Untypeable locus retention
-        retained_evals: list[dict[str, Any]] = []
-        for ev in evaluated:
-            if ev["depth"] < self.min_depth:
-                continue
-            if ev["completeness"] >= self.min_completeness:
-                retained_evals.append(ev)
-                continue
-            # Partial/novel retention gate: keep only if scheme has no typeable call, >=25% genes are present
-            # (rejecting 1-2 ORF IS-element hitchhikers), identity meets threshold, and physical linkage exists.
-            if (
-                ev["db_idx"] not in typeable_dbs
-                and ev["completeness"] >= self._PARTIAL_COMPLETENESS_FLOOR
-                and ev["n_found"] >= 1
-                and ev["pident"] >= ev["id_thresh"]
-                and (ev["n_linked"] >= 1 or (ev["n_bp"] > 0 and ev["n_found"] >= 2))
-            ):
-                retained_evals.append(ev)
-
-        if not retained_evals:
+        # Vectorized retention gate: full candidates or genuine partial/novel Untypeable calls
+        db_has_typeable = np.zeros(len(dbs), dtype=np.bool_)
+        np.logical_or.at(db_has_typeable, cand_db_idx, cand_typeable)
+        partial_ok = (
+            ~db_has_typeable[cand_db_idx]
+            & (cand_comp >= self._PARTIAL_COMPLETENESS_FLOOR)
+            & (cand_found >= 1)
+            & (cand_pident >= cand_id_thresh)
+            & ((cand_linked >= 1) | ((cand_n_bp > 0) & (cand_found >= 2)))
+        )
+        keep_mask = (cand_depths >= self.min_depth) & ((cand_comp >= self.min_completeness) | partial_ok)
+        surv_idx = np.flatnonzero(keep_mask).astype(np.int32)
+        if len(surv_idx) == 0:
             return LocusCalls.empty()
 
-        retained_evals = self._prune_homologous_shadows(retained_evals, cand_loci)
+        kept_idx = self._prune_homologous_shadows(
+            surv_idx, cand_db_idx, cand_comp, cand_rates, cand_g_off, cand_g_len, found_genes, cand_loci
+        )
+        order = kept_idx[np.lexsort((-cand_rates[kept_idx], cand_db_idx[kept_idx]))]
+        n_calls = len(order)
 
-        # Sort by (db_idx asc, rate desc) for deterministic reporting
-        retained_evals.sort(key=lambda e: (e["db_idx"], -e["rate"]))
+        sel_local = active_local[order]
+        sel_global = cand_global_arr[order]
+        sel_db = cand_db_idx[order]
+        sel_rates = cand_rates[order]
+        sel_taxa = dbs.taxa[sel_db]
 
         # Within-scheme and cross-taxon abundance normalization
-        db_rate_sums: dict[int, float] = {}
-        for ev in retained_evals:
-            db_rate_sums[ev["db_idx"]] = db_rate_sums.get(ev["db_idx"], 0.0) + ev["rate"]
+        db_rate_sums = np.bincount(sel_db, weights=sel_rates, minlength=len(dbs))
+        scheme_denom = db_rate_sums[sel_db]
+        scheme_prop_arr = np.where(scheme_denom > 0.0, sel_rates / np.maximum(scheme_denom, 1e-30), 0.0).astype(
+            np.float32
+        )
 
         taxon_scheme_rates: dict[int, list[float]] = {}
-        for db_i, r_sum in db_rate_sums.items():
-            tax = int(dbs.taxa[db_i])
-            taxon_scheme_rates.setdefault(tax, []).append(r_sum)
+        for db_i in np.unique(sel_db).tolist():
+            taxon_scheme_rates.setdefault(int(dbs.taxa[db_i]), []).append(float(db_rate_sums[db_i]))
         taxon_rates = {tax: float(np.median(vals)) for tax, vals in taxon_scheme_rates.items()}
         total_taxon_rate = sum(taxon_rates.values())
+        tax_prop_arr = (
+            np.array([taxon_rates[int(t)] / total_taxon_rate for t in sel_taxa.tolist()], dtype=np.float32)
+            if total_taxon_rate > 0.0
+            else np.zeros(n_calls, dtype=np.float32)
+        )
+        sample_prop_arr = (tax_prop_arr * scheme_prop_arr).astype(np.float32)
 
-        n_calls = len(retained_evals)
-        samples_list: list[bytes] = []
-        db_kw_list: list[bytes] = []
-        db_name_list: list[bytes] = []
-        db_ver_list: list[bytes] = []
-        db_org_list: list[bytes] = []
-        db_taxa_arr = np.empty(n_calls, dtype=np.uint32)
-        locus_idx_arr = np.empty(n_calls, dtype=np.int32)
-        loci_list: list[bytes] = []
-        types_list: list[bytes] = []
-        typeable_arr = np.empty(n_calls, dtype=np.bool_)
-        probs_arr = np.empty(n_calls, dtype=np.uint8)
-        prob_sym_list: list[bytes] = []
-        n_pieces_arr = np.empty(n_calls, dtype=np.uint16)
-        n_bp_arr = np.empty(n_calls, dtype=np.uint16)
-        depths_arr = np.empty(n_calls, dtype=np.float32)
-        rates_arr = np.empty(n_calls, dtype=np.float64)
-        scheme_prop_arr = np.empty(n_calls, dtype=np.float32)
-        sample_prop_arr = np.empty(n_calls, dtype=np.float32)
-        assigned_arr = np.empty(n_calls, dtype=np.float64)
-        exclusive_arr = np.empty(n_calls, dtype=np.float64)
-        comp_arr = np.empty(n_calls, dtype=np.float32)
-        pcov_arr = np.empty(n_calls, dtype=np.float32)
-        pident_arr = np.empty(n_calls, dtype=np.float32)
-        found_arr = np.empty(n_calls, dtype=np.uint16)
-        total_arr = np.empty(n_calls, dtype=np.uint16)
-        gc_parts: list[GeneCalls] = []
-        gc_lens = np.empty(n_calls, dtype=np.int32)
+        all_gc_full = GeneCalls(
+            gene_ids=cand_loci.genes.ids,
+            gene_clusters=cand_loci.gene_clusters,
+            gene_positions=cand_loci.gene_positions,
+            states=all_states,
+            mean_depths=gene_cov.mean_depths,
+            breadths=gene_cov.breadths,
+            protein_identities=gene_pidents,
+            retained_fractions=gene_retained,
+            lof_fractions=gene_lof,
+        )
+        gc_lens = cand_g_len[order]
+        gc_slices = [
+            np.arange(int(cand_g_off[idx_i]), int(cand_g_off[idx_i]) + int(cand_g_len[idx_i]), dtype=np.int32)
+            for idx_i in order.tolist()
+        ]
+        all_gc = all_gc_full[np.concatenate(gc_slices)] if (gc_slices and int(gc_lens.sum()) > 0) else GeneCalls.empty()
 
         rec_parts: list[Reads] = []
-        rec_loci = np.empty(n_calls, dtype=np.int32)
         rec_lens = np.empty(n_calls, dtype=np.int32)
+        cand_to_call = np.full(n_cand, -1, dtype=np.int32)
+        cand_to_call[sel_local] = np.arange(n_calls, dtype=np.int32)
+        m_call = cand_to_call[active_mappings.target_indices.astype(np.int32, copy=False)]
+        ns_mask = (m_call >= 0) & (~active_mappings.is_supplementary)
+        sel_m = ns_mask if bool(np.any(ns_mask)) else (m_call >= 0)
+        if bool(np.any(sel_m)):
+            q_m = active_mappings.query_indices[sel_m].astype(np.int32, copy=False)
+            c_m = m_call[sel_m]
+            w_m = active_mappings.weights[sel_m].astype(np.float64, copy=False)
+            l_m = active_raw_w[sel_m].astype(np.float64, copy=False)
+            ts_m = active_mappings.target_intervals.starts[sel_m].astype(np.int32, copy=False)
+            te_m = active_mappings.target_intervals.ends[sel_m].astype(np.int32, copy=False)
+            fid_m = active_mappings.fidents[sel_m].astype(np.float32, copy=False)
+            min_fid_m = np.where(
+                reads.is_long_mask[q_m],
+                np.float32(self._RECRUIT_RESCUE_LONG_IDENTITY),
+                np.float32(self._RECRUIT_RESCUE_SHORT_IDENTITY),
+            )
+            fit_m = fid_m >= min_fid_m
+            ord_qc = np.lexsort((c_m, q_m))
+            qs, cs, ws, ls = q_m[ord_qc], c_m[ord_qc], w_m[ord_qc], l_m[ord_qc]
+            grp_starts = np.empty(len(ord_qc), dtype=np.bool_)
+            grp_starts[0] = True
+            grp_starts[1:] = (qs[1:] != qs[:-1]) | (cs[1:] != cs[:-1])
+            s_idx = np.flatnonzero(grp_starts)
+            q_u, c_u = qs[s_idx], cs[s_idx]
+            w_qc = np.maximum.reduceat(ws, s_idx)
+            l_qc = np.maximum.reduceat(ls, s_idx)
 
-        for c_i, ev in enumerate(retained_evals):
-            db_i = ev["db_idx"]
-            g_global = ev["global_idx"]
-            tax = int(dbs.taxa[db_i])
-            s_prop = ev["rate"] / db_rate_sums[db_i] if db_rate_sums[db_i] > 0.0 else 0.0
-            t_prop = taxon_rates[tax] / total_taxon_rate if total_taxon_rate > 0.0 else 0.0
+            tpl_of_read = np.arange(len(reads), dtype=np.int32)
+            if len(reads) >= 2:
+                r2_idx = np.flatnonzero(ReadInfo.intact_pair_starts(reads.infos)).astype(np.int32) + 1
+                tpl_of_read[r2_idx] = r2_idx - 1
+            uniq_tpl, inv_tpl = np.unique(tpl_of_read[q_u], return_inverse=True)
+            m_inv_tpl = np.searchsorted(uniq_tpl, tpl_of_read[q_m])
+            w_mat = np.zeros((len(uniq_tpl), n_calls), dtype=np.float64)
+            l_mat = np.zeros((len(uniq_tpl), n_calls), dtype=np.float64)
+            np.maximum.at(w_mat, (inv_tpl, c_u), w_qc)
+            np.add.at(l_mat, (inv_tpl, c_u), l_qc)
+            l_eff = np.where(w_mat >= self.recruit_min_weight, l_mat, 0.0)
+            max_l = l_eff.max(axis=1)
+            for c_i in range(n_calls):
+                keep_t = (
+                    (w_mat[:, c_i] >= self.recruit_min_weight)
+                    & (max_l > 0.0)
+                    & (l_eff[:, c_i] >= self.recruit_tie_ratio * max_l)
+                )
+                if n_calls > 1:
+                    cm_idx = np.flatnonzero((c_m == c_i) & fit_m)
+                    if len(cm_idx) > 0:
+                        loc_len = int(cand_loci.seqs.lengths[int(sel_local[c_i])])
+                        if loc_len > 0:
+                            cm_tpl = m_inv_tpl[cm_idx]
+                            s_c = np.clip(ts_m[cm_idx], 0, loc_len)
+                            e_c = np.clip(te_m[cm_idx], 0, loc_len)
+                            diff_all = np.zeros(loc_len + 1, dtype=np.int32)
+                            np.add.at(diff_all, s_c, 1)
+                            np.subtract.at(diff_all, e_c, 1)
+                            cov_all = np.cumsum(diff_all[:-1])
+                            st_mask = keep_t[cm_tpl]
+                            diff_st = np.zeros(loc_len + 1, dtype=np.int32)
+                            if bool(np.any(st_mask)):
+                                np.add.at(diff_st, s_c[st_mask], 1)
+                                np.subtract.at(diff_st, e_c[st_mask], 1)
+                            cov_st = np.cumsum(diff_st[:-1])
+                            min_fill = max(2, int(round(0.15 * float(cand_depths[int(order[c_i])]))))
+                            dropout = (cov_st < min_fill) & (cov_all >= np.maximum(min_fill, 2 * cov_st + 2))
+                            if bool(np.any(dropout)):
+                                pref = np.concatenate((np.zeros(1, dtype=np.int32), np.cumsum(dropout, dtype=np.int32)))
+                                resc = pref[e_c] > pref[s_c]
+                                if bool(np.any(resc)):
+                                    keep_t = keep_t.copy()
+                                    keep_t[cm_tpl[resc]] = True
+                call_reads = reads.select_templates(uniq_tpl[keep_t]) if bool(np.any(keep_t)) else Reads.empty()
+                rec_lens[c_i] = len(call_reads)
+                if len(call_reads) > 0:
+                    rec_parts.append(call_reads)
+        else:
+            rec_lens.fill(0)
 
-            kw_b = bytes(dbs.keywords[db_i])
-            loc_b = bytes(act_loci.seqs.ids[g_global])
-            samples_list.append(sample_b)
-            db_kw_list.append(kw_b)
-            db_name_list.append(bytes(dbs.names[db_i]))
-            db_ver_list.append(bytes(dbs.versions[db_i]))
-            db_org_list.append(bytes(dbs.organisms[db_i]))
-            db_taxa_arr[c_i] = tax
-            locus_idx_arr[c_i] = g_global
-            loci_list.append(loc_b)
-            types_list.append(bytes(act_loci.serotypes[g_global]))
-            typeable_arr[c_i] = bool(ev["typeable"])
-            probs_arr[c_i] = int(ev["prob"])
-            prob_sym_list.append(ProblemFormat.to_symbols(ev["prob"], n_pieces=ev["n_pieces"]))
-            n_pieces_arr[c_i] = int(ev["n_pieces"])
-            n_bp_arr[c_i] = int(ev["n_bp"])
-            depths_arr[c_i] = float(ev["depth"])
-            rates_arr[c_i] = float(ev["rate"])
-            scheme_prop_arr[c_i] = float(s_prop)
-            sample_prop_arr[c_i] = float(t_prop * s_prop)
-            assigned_arr[c_i] = float(ev["assigned"])
-            exclusive_arr[c_i] = float(ev["exclusive"])
-            comp_arr[c_i] = float(ev["completeness"])
-            pcov_arr[c_i] = float(ev["pcov"])
-            pident_arr[c_i] = float(ev["pident"])
-            found_arr[c_i] = int(ev["n_found"])
-            total_arr[c_i] = int(ev["n_total"])
-            gc_parts.append(ev["gene_calls"])
-            gc_lens[c_i] = len(ev["gene_calls"])
-
-            hit_q = active_mappings.query_indices[
-                (active_mappings.target_indices == int(ev["local_idx"]))
-                & (active_mappings.weights >= self.recruit_min_weight)
-            ]
-            call_reads = reads.select_templates(hit_q)
-            rec_loci[c_i] = g_global
-            rec_lens[c_i] = len(call_reads)
-            if len(call_reads) > 0:
-                rec_parts.append(call_reads)
-
-        all_gc = GeneCalls.concat(gc_parts) if gc_parts else GeneCalls.empty()
         all_rec = Reads.empty() if not rec_parts else (rec_parts[0] if len(rec_parts) == 1 else Reads.concat(rec_parts))
-        rec_offs = RaggedBatch.lengths_to_offsets(rec_lens)
-
         return LocusCalls(
-            samples=self._pack_bytes(samples_list),
-            db_keywords=self._pack_bytes(db_kw_list),
-            db_names=self._pack_bytes(db_name_list),
-            db_versions=self._pack_bytes(db_ver_list),
-            db_organisms=self._pack_bytes(db_org_list),
-            db_taxa=db_taxa_arr,
-            locus_indices=locus_idx_arr,
-            loci=self._pack_bytes(loci_list),
-            types=self._pack_bytes(types_list),
-            typeable=typeable_arr,
-            problems=probs_arr,
-            problem_symbols=self._pack_bytes(prob_sym_list),
-            n_pieces=n_pieces_arr,
-            n_breakpoints=n_bp_arr,
-            depths=depths_arr,
-            rates=rates_arr,
+            samples=np.full(n_calls, sample_b, dtype=f"|S{max(len(sample_b), 1)}"),
+            db_keywords=dbs.keywords[sel_db],
+            db_names=dbs.names[sel_db],
+            db_versions=dbs.versions[sel_db],
+            db_organisms=dbs.organisms[sel_db],
+            db_taxa=sel_taxa,
+            locus_indices=sel_global,
+            loci=act_loci.seqs.ids[sel_global],
+            types=act_loci.serotypes[sel_global],
+            typeable=cand_typeable[order],
+            problems=cand_probs[order],
+            n_pieces=cand_n_pieces[order],
+            n_breakpoints=cand_n_bp[order],
+            depths=cand_depths[order],
+            rates=sel_rates,
             scheme_proportions=scheme_prop_arr,
             sample_proportions=sample_prop_arr,
-            assigned_reads=assigned_arr,
-            exclusive_reads=exclusive_arr,
-            completeness=comp_arr,
-            percent_coverages=pcov_arr,
-            percent_identities=pident_arr,
-            expected_genes_found=found_arr,
-            expected_genes_total=total_arr,
+            assigned_reads=cand_assigned[order],
+            exclusive_reads=cand_exclusive[order],
+            completeness=cand_comp[order],
+            percent_coverages=cand_pcov[order],
+            percent_identities=cand_pident[order],
+            expected_genes_found=cand_found[order],
+            expected_genes_total=cand_total[order],
             gene_calls=all_gc,
             offsets=RaggedBatch.lengths_to_offsets(gc_lens),
             lengths=gc_lens,
             recruited_reads=all_rec,
-            recruited_locus_indices=rec_loci,
-            recruited_offsets=rec_offs,
+            recruited_locus_indices=sel_global,
+            recruited_offsets=RaggedBatch.lengths_to_offsets(rec_lens),
             recruited_lengths=rec_lens,
         )

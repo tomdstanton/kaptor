@@ -10,22 +10,25 @@ import pytest
 from baclib.io.auto import BioIO
 from baclib.io.fastq import FastqWriter
 from baclib.io.tsv import TsvWriter
+from baclib.seq.assembly import Assemblies
 from baclib.seq.reads.models import Reads
 from clio.color import Colors
 
-from kaptor.assemble import LocusAssembler, LocusAssemblies
+from kaptor.assemble import LocusAssembler
 from kaptor.cli import App
 from kaptor.db.models import Databases
 from kaptor.pipeline import KaptorPipeline
 from kaptor.screen import ScreenHit
 from kaptor.tsv import (
+    AssembliesTsvWriter,
     DatabasesTsvWriter,
     KaptorTsv,
-    LocusAssembliesTsvWriter,
     LocusCallsTsvWriter,
+    LocusComparisonsTsvWriter,
     ScreenHitsTsvWriter,
 )
 from kaptor.typing import GeneCall, GeneCalls, GeneState, LocusCall, LocusCalls, TypingProblem
+from kaptor.viz.compare import LocusComparator, LocusComparisons
 from tests.conftest import simulate_paired_reads
 
 
@@ -145,8 +148,8 @@ def test_locus_calls_tsv_writer_schema_units_partition_and_slice() -> None:
     assert empty_lines == ["\t".join(LocusCallsTsvWriter.COLUMNS)]
 
 
-def test_screen_databases_and_assemblies_tsv_writers(sim_panel: dict[str, Any]) -> None:
-    """Exercise `ScreenHitsTsvWriter`, `DatabasesTsvWriter` (`databases`/`loci`), and `LocusAssembliesTsvWriter`."""
+def test_screen_databases_assemblies_and_comparisons_tsv_writers(sim_panel: dict[str, Any]) -> None:
+    """Exercise `ScreenHitsTsvWriter`, `DatabasesTsvWriter`, `AssembliesTsvWriter`, and `LocusComparisonsTsvWriter`."""
     dbs: Databases = sim_panel["dbs"]
     hit = ScreenHit(b"S1", b"sim_a_k", b"KL1", db_taxon=1001, type_name=b"K1", proportion=0.75, rate=0.12).to_batch()
     hit_lines = ScreenHitsTsvWriter.to_bytes(hit, float_precision=2).decode("utf-8").splitlines()
@@ -166,25 +169,34 @@ def test_screen_databases_and_assemblies_tsv_writers(sim_panel: dict[str, Any]) 
     with pytest.raises(ValueError, match="Unsupported table"):
         DatabasesTsvWriter.to_bytes(dbs, table="invalid")
 
-    reads = simulate_paired_reads([(sim_panel["seqs"]["sim_a_k:KL1"], 35.0)], seed=401)
-    calls = KaptorPipeline(dbs=dbs).typer(reads, dbs, sample="S_ASM")
+    reads = simulate_paired_reads([(sim_panel["seqs"]["sim_a_k:KL1"], 35.0)], seed=401, sample="S_ASM")
+    calls = KaptorPipeline(dbs=dbs).typer(reads, dbs)
     asm = LocusAssembler()(calls)
     assert len(asm) >= 1
 
-    asm_loci = LocusAssembliesTsvWriter.to_bytes(asm, table="loci").decode("utf-8").splitlines()
-    assert asm_loci[0].split("\t")[:4] == ["sample", "db", "locus", "type"]
+    asm_loci = AssembliesTsvWriter.to_bytes(asm, table="loci").decode("utf-8").splitlines()
+    assert asm_loci[0].split("\t")[:4] == ["sample", "db", "locus", "n_unitigs"]
     assert len(asm_loci) == 1 + len(asm)
 
-    asm_unitigs = LocusAssembliesTsvWriter.to_bytes(asm, table="unitigs").decode("utf-8").splitlines()
+    asm_unitigs = AssembliesTsvWriter.to_bytes(asm, table="unitigs").decode("utf-8").splitlines()
     assert asm_unitigs[0].split("\t")[:4] == ["sample", "db", "locus", "unitig"]
     assert len(asm_unitigs) == 1 + asm.total_nodes
 
-    asm_links = LocusAssembliesTsvWriter.to_bytes(asm, table="links").decode("utf-8").splitlines()
-    assert asm_links[0].split("\t") == list(LocusAssembliesTsvWriter.TABLES["links"])
+    asm_links = AssembliesTsvWriter.to_bytes(asm, table="links").decode("utf-8").splitlines()
+    assert asm_links[0].split("\t") == list(AssembliesTsvWriter.TABLES["links"])
     assert len(asm_links) == 1 + asm.total_edges
 
-    empty_asm = LocusAssembliesTsvWriter.to_bytes(LocusAssemblies.empty(), table="loci").decode("utf-8").splitlines()
-    assert empty_asm == ["\t".join(LocusAssembliesTsvWriter.TABLES["loci"])]
+    empty_asm = AssembliesTsvWriter.to_bytes(Assemblies.empty(), table="loci").decode("utf-8").splitlines()
+    assert empty_asm == ["\t".join(AssembliesTsvWriter.TABLES["loci"])]
+
+    comp = LocusComparator(refs=("sim_a_k:KL1", "sim_a_k:KL2")).compare_sources((), dbs)
+    assert KaptorTsv.writer_for(LocusComparisons) == (LocusComparisonsTsvWriter, ("tracks", "genes", "edges"), "tracks")
+    t_lines = LocusComparisonsTsvWriter.to_bytes(comp, table="tracks").decode("utf-8").splitlines()
+    g_lines = LocusComparisonsTsvWriter.to_bytes(comp, table="genes").decode("utf-8").splitlines()
+    e_lines = LocusComparisonsTsvWriter.to_bytes(comp, table="edges").decode("utf-8").splitlines()
+    assert (
+        len(t_lines) == 1 + len(comp) and len(g_lines) == 1 + len(comp.gene_ids) and len(e_lines) == 1 + len(comp.edges)
+    )
 
 
 def test_kaptor_tsv_multi_archive_gz_errors_and_generic_fallback(tmp_path: Path) -> None:

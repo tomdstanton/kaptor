@@ -7,8 +7,10 @@ Each kaptor result container has a matching `TsvWriter` subclass:
   pipe-joined `TypingProblem` flags.
 - [`ScreenHitsTsvWriter`][kaptor.tsv.ScreenHitsTsvWriter]: candidate-locus screening table (`hits`)
   for [`ScreenHits`][kaptor.screen.ScreenHits].
-- [`LocusAssembliesTsvWriter`][kaptor.tsv.LocusAssembliesTsvWriter]: locus assembly tables (`loci`,
-  `unitigs`, or `links`) for [`LocusAssemblies`][kaptor.assemble.LocusAssemblies].
+- [`AssembliesTsvWriter`][kaptor.tsv.AssembliesTsvWriter]: locus assembly tables (`loci`,
+  `unitigs`, or `links`) for `baclib` `Assemblies`.
+- [`LocusComparisonsTsvWriter`][kaptor.tsv.LocusComparisonsTsvWriter]: locus synteny comparison
+  tables (`tracks`, `genes`, or `edges`) for [`LocusComparisons`][kaptor.viz.compare.LocusComparisons].
 - [`DatabasesTsvWriter`][kaptor.tsv.DatabasesTsvWriter]: reference database tables (`databases` or
   `loci`) for [`Databases`][kaptor.db.models.Databases].
 - [`KaptorTsv`][kaptor.tsv.KaptorTsv]: auto-detects `.bacz` types, combines one or more matching
@@ -40,16 +42,17 @@ from typing import IO, Any, ClassVar, Never, final
 import numpy as np
 from baclib.io.bacz import BaczReader
 from baclib.io.tsv import TsvWriter
-from baclib.seq.assembly import ContigEdge, ContigNode
+from baclib.seq.assembly import Assemblies, Assembly, ContigEdge, ContigNode
 from baclib.struct import Batch, View
 from baclib.types import Types
 
-from kaptor.assemble import LocusAssemblies, LocusAssembly
+from kaptor.assemble import LocusAssembler
 from kaptor.db.models import Database, Databases
 from kaptor.events import StepEvent
 from kaptor.pipeline import ReadIngestor
 from kaptor.screen import ScreenHit, ScreenHits
 from kaptor.typing import GeneState, LocusCall, LocusCalls, TypingProblem
+from kaptor.viz.compare import LocusComparison, LocusComparisons, TrackGeneFlags, TrackGeneState
 
 
 class _MultiTableTsvWriter[T: View[Any], B: Batch[Any]](TsvWriter[T, B]):
@@ -250,8 +253,8 @@ class ScreenHitsTsvWriter(TsvWriter[ScreenHit, ScreenHits]):
         return out
 
 
-class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssemblies]):
-    r"""TSV writer for [`LocusAssemblies`][kaptor.assemble.LocusAssemblies] (`loci`, `unitigs`, and `links` tables)."""
+class AssembliesTsvWriter(_MultiTableTsvWriter[Assembly, Assemblies]):
+    r"""TSV writer for standard `baclib` `Assemblies` (`loci`, `unitigs`, and `links` tables)."""
 
     DEFAULT_TABLE: ClassVar[str] = "loci"
     TABLES: ClassVar[dict[str, tuple[str, ...]]] = {
@@ -259,7 +262,6 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
             "sample",
             "db",
             "locus",
-            "type",
             "n_unitigs",
             "n_links",
             "n_walks",
@@ -293,16 +295,29 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
         ),
     }
 
-    def _extract_columns(self, batch: LocusAssemblies, names: tuple[str, ...]) -> Mapping[str, Any]:
+    @staticmethod
+    def _split_names(batch: Assemblies) -> tuple[Types.BytesArray, Types.BytesArray, Types.BytesArray]:
+        n = len(batch)
+        if n == 0:
+            return Types.EMPTY_BYTES, Types.EMPTY_BYTES, Types.EMPTY_BYTES
+        parsed = [LocusAssembler.parse_name(bytes(x)) for x in batch.names.tolist()]
+        return (
+            np.array([p[0] for p in parsed], dtype="S"),
+            np.array([p[1] for p in parsed], dtype="S"),
+            np.array([p[2] for p in parsed], dtype="S"),
+        )
+
+    def _extract_columns(self, batch: Assemblies, names: tuple[str, ...]) -> Mapping[str, Any]:
         if self._table == "unitigs":
             return self._extract_unitigs(batch, names)
         if self._table == "links":
             return self._extract_links(batch, names)
         return self._extract_loci(batch, names)
 
-    @staticmethod
-    def _extract_loci(batch: LocusAssemblies, names: tuple[str, ...]) -> dict[str, Any]:
+    @classmethod
+    def _extract_loci(cls, batch: Assemblies, names: tuple[str, ...]) -> dict[str, Any]:
         n = len(batch)
+        samples, dbs, loci = cls._split_names(batch)
         n0 = int(batch.node_offsets[0]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         n1 = int(batch.node_offsets[-1]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         u_lens = batch.contig_lengths[n0:n1] if n1 > n0 else Types.EMPTY_I32
@@ -342,13 +357,11 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
         for name in names:
             match name:
                 case "sample":
-                    out[name] = batch.samples
+                    out[name] = samples
                 case "db":
-                    out[name] = batch.db_keywords
+                    out[name] = dbs
                 case "locus":
-                    out[name] = batch.loci
-                case "type":
-                    out[name] = batch.types
+                    out[name] = loci
                 case "n_unitigs":
                     out[name] = batch.node_lengths
                 case "n_links":
@@ -365,9 +378,10 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
                     out[name] = is_circ
         return out
 
-    @staticmethod
-    def _extract_unitigs(batch: LocusAssemblies, names: tuple[str, ...]) -> dict[str, Any]:
+    @classmethod
+    def _extract_unitigs(cls, batch: Assemblies, names: tuple[str, ...]) -> dict[str, Any]:
         n = len(batch)
+        samples, dbs, loci = cls._split_names(batch)
         n0 = int(batch.node_offsets[0]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         n1 = int(batch.node_offsets[-1]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         has_nodes = n > 0 and n1 > n0
@@ -377,11 +391,11 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
         for name in names:
             match name:
                 case "sample":
-                    out[name] = np.repeat(batch.samples, repeats) if has_nodes else Types.EMPTY_BYTES
+                    out[name] = np.repeat(samples, repeats) if has_nodes else Types.EMPTY_BYTES
                 case "db":
-                    out[name] = np.repeat(batch.db_keywords, repeats) if has_nodes else Types.EMPTY_BYTES
+                    out[name] = np.repeat(dbs, repeats) if has_nodes else Types.EMPTY_BYTES
                 case "locus":
-                    out[name] = np.repeat(batch.loci, repeats) if has_nodes else Types.EMPTY_BYTES
+                    out[name] = np.repeat(loci, repeats) if has_nodes else Types.EMPTY_BYTES
                 case "unitig":
                     out[name] = batch.active_contigs.ids if has_nodes else Types.EMPTY_BYTES
                 case "length_bp":
@@ -402,9 +416,10 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
                     )
         return out
 
-    @staticmethod
-    def _extract_links(batch: LocusAssemblies, names: tuple[str, ...]) -> dict[str, Any]:
+    @classmethod
+    def _extract_links(cls, batch: Assemblies, names: tuple[str, ...]) -> dict[str, Any]:
         n = len(batch)
+        samples, dbs, loci = cls._split_names(batch)
         n0 = int(batch.node_offsets[0]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         n1 = int(batch.node_offsets[-1]) if (n > 0 and len(batch.node_offsets) > 0) else 0
         e0 = int(batch.edge_indptr[n0]) if (n1 > n0 and len(batch.edge_indptr) > n0) else 0
@@ -425,11 +440,11 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
         for name in names:
             match name:
                 case "sample":
-                    out[name] = np.repeat(batch.samples, e_counts)
+                    out[name] = np.repeat(samples, e_counts)
                 case "db":
-                    out[name] = np.repeat(batch.db_keywords, e_counts)
+                    out[name] = np.repeat(dbs, e_counts)
                 case "locus":
-                    out[name] = np.repeat(batch.loci, e_counts)
+                    out[name] = np.repeat(loci, e_counts)
                 case "source_unitig":
                     out[name] = u_ids[src_l]
                 case "source_strand":
@@ -440,6 +455,166 @@ class LocusAssembliesTsvWriter(_MultiTableTsvWriter[LocusAssembly, LocusAssembli
                     out[name] = np.where(ContigEdge.TGT_REV.extract_array(et) != np.uint64(0), b"-", b"+")
                 case "cigar":
                     out[name] = batch.edge_cigars[e0:e1].to_bytes_list()
+        return out
+
+
+class LocusComparisonsTsvWriter(_MultiTableTsvWriter[LocusComparison, LocusComparisons]):
+    r"""TSV writer for [`LocusComparisons`][kaptor.viz.compare.LocusComparisons] (`tracks`, `genes`, `edges`)."""
+
+    DEFAULT_TABLE: ClassVar[str] = "tracks"
+    _STATE_LABELS: ClassVar[Types.BytesArray] = np.array(
+        [st.name.lower().encode("ascii") for st in TrackGeneState], dtype="S"
+    )
+    TABLES: ClassVar[dict[str, tuple[str, ...]]] = {
+        "tracks": (
+            "name",
+            "sample",
+            "db",
+            "locus",
+            "type",
+            "kind",
+            "orientation",
+            "offset_bp",
+            "total_bp",
+            "n_pieces",
+            "n_genes",
+        ),
+        "genes": (
+            "track",
+            "sample",
+            "db",
+            "locus",
+            "piece",
+            "gene_id",
+            "cluster",
+            "product",
+            "start",
+            "end",
+            "strand",
+            "state",
+            "is_reference",
+            "identity",
+            "coverage",
+            "depth",
+            "homology_id",
+        ),
+        "edges": (
+            "query_track",
+            "target_track",
+            "query_gene",
+            "target_gene",
+            "identity",
+            "coverage",
+            "score",
+        ),
+    }
+
+    def _extract_columns(self, batch: LocusComparisons, names: tuple[str, ...]) -> Mapping[str, Any]:
+        if self._table == "genes":
+            return self._extract_genes(batch, names)
+        if self._table == "edges":
+            return self._extract_edges(batch, names)
+        return self._extract_tracks(batch, names)
+
+    @staticmethod
+    def _extract_tracks(batch: LocusComparisons, names: tuple[str, ...]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name in names:
+            match name:
+                case "name":
+                    out[name] = batch.names
+                case "sample":
+                    out[name] = batch.samples
+                case "db":
+                    out[name] = batch.db_keywords
+                case "locus":
+                    out[name] = batch.loci
+                case "type":
+                    out[name] = batch.types
+                case "kind":
+                    out[name] = batch.kinds
+                case "orientation":
+                    out[name] = np.where(batch.track_orientations >= 0, b"+", b"-")
+                case "offset_bp":
+                    out[name] = batch.track_offsets_bp
+                case "total_bp":
+                    out[name] = batch.total_bps
+                case "n_pieces":
+                    out[name] = batch.n_pieces
+                case "n_genes":
+                    out[name] = batch.lengths
+        return out
+
+    @classmethod
+    def _extract_genes(cls, batch: LocusComparisons, names: tuple[str, ...]) -> dict[str, Any]:
+        s, e = batch.active_bounds
+        has_g = len(batch) > 0 and e > s
+        seg = batch.segment_ids if has_g else Types.EMPTY_I32
+        flags = batch.gene_flags[s:e] if has_g else Types.EMPTY_U16
+        states = TrackGeneFlags.STATE.extract_array(flags) if has_g else Types.EMPTY_U16
+        ivs = batch.plot_intervals[s:e] if has_g else batch.plot_intervals[:0]
+        out: dict[str, Any] = {}
+        for name in names:
+            match name:
+                case "track":
+                    out[name] = batch.names[seg] if has_g else Types.EMPTY_BYTES
+                case "sample":
+                    out[name] = batch.samples[seg] if has_g else Types.EMPTY_BYTES
+                case "db":
+                    out[name] = batch.db_keywords[seg] if has_g else Types.EMPTY_BYTES
+                case "locus":
+                    out[name] = batch.loci[seg] if has_g else Types.EMPTY_BYTES
+                case "piece":
+                    out[name] = batch.piece_ids[s:e] if has_g else Types.EMPTY_BYTES
+                case "gene_id":
+                    out[name] = batch.gene_ids[s:e] if has_g else Types.EMPTY_BYTES
+                case "cluster":
+                    out[name] = batch.gene_clusters[s:e] if has_g else Types.EMPTY_BYTES
+                case "product":
+                    out[name] = batch.gene_products[s:e] if has_g else Types.EMPTY_BYTES
+                case "start":
+                    out[name] = ivs.starts if has_g else Types.EMPTY_I32
+                case "end":
+                    out[name] = ivs.ends if has_g else Types.EMPTY_I32
+                case "strand":
+                    out[name] = np.where(ivs.strands >= 0, b"+", b"-") if has_g else Types.EMPTY_BYTES
+                case "state":
+                    out[name] = cls._STATE_LABELS[states] if has_g else Types.EMPTY_BYTES
+                case "is_reference":
+                    out[name] = (
+                        TrackGeneFlags.IS_REFERENCE.extract_array(flags) != np.uint16(0) if has_g else Types.EMPTY_BOOL
+                    )
+                case "identity":
+                    out[name] = batch.gene_identities[s:e].astype(np.float64) / 100.0 if has_g else Types.EMPTY_F64
+                case "coverage":
+                    out[name] = batch.gene_coverages[s:e].astype(np.float64) / 100.0 if has_g else Types.EMPTY_F64
+                case "depth":
+                    out[name] = batch.gene_depths[s:e] if has_g else Types.EMPTY_F32
+                case "homology_id":
+                    out[name] = batch.homology_ids[s:e] if has_g else Types.EMPTY_I32
+        return out
+
+    @staticmethod
+    def _extract_edges(batch: LocusComparisons, names: tuple[str, ...]) -> dict[str, Any]:
+        ed = batch.edges
+        has_e = len(ed) > 0 and len(batch) > 0
+        out: dict[str, Any] = {}
+        for name in names:
+            match name:
+                case "query_track":
+                    out[name] = batch.names[ed.query_tracks] if has_e else Types.EMPTY_BYTES
+                case "target_track":
+                    out[name] = batch.names[ed.target_tracks] if has_e else Types.EMPTY_BYTES
+                case "query_gene":
+                    out[name] = batch.gene_ids[ed.query_genes] if has_e else Types.EMPTY_BYTES
+                case "target_gene":
+                    out[name] = batch.gene_ids[ed.target_genes] if has_e else Types.EMPTY_BYTES
+                case "identity":
+                    out[name] = ed.identities.astype(np.float64) / 100.0 if has_e else Types.EMPTY_F64
+                case "coverage":
+                    out[name] = ed.coverages.astype(np.float64) / 100.0 if has_e else Types.EMPTY_F64
+                case "score":
+                    out[name] = ed.scores if has_e else Types.EMPTY_I32
         return out
 
 
@@ -580,8 +755,10 @@ class KaptorTsv:
             return LocusCallsTsvWriter, ("calls",), "calls"
         if issubclass(batch_cls, ScreenHits):
             return ScreenHitsTsvWriter, ("hits",), "hits"
-        if issubclass(batch_cls, LocusAssemblies):
-            return LocusAssembliesTsvWriter, ("loci", "unitigs", "links"), "loci"
+        if issubclass(batch_cls, LocusComparisons):
+            return LocusComparisonsTsvWriter, ("tracks", "genes", "edges"), "tracks"
+        if issubclass(batch_cls, Assemblies):
+            return AssembliesTsvWriter, ("loci", "unitigs", "links"), "loci"
         if issubclass(batch_cls, Databases):
             return DatabasesTsvWriter, ("databases", "loci"), "databases"
         if issubclass(batch_cls, Batch):

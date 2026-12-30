@@ -2,7 +2,6 @@
 
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 PYTHON_MAX_LOC = 1100
@@ -14,7 +13,7 @@ def _count_lines(path: Path) -> int:
         return sum(1 for _ in fh)
 
 
-def check_architecture(root: Path = Path(".")) -> int:
+def check_architecture(root: Path = Path(".")) -> None:
     """Validate LOC caps, zero-byte `__init__.py`, and `ast-grep scan` rules."""
     errors: list[str] = []
 
@@ -45,11 +44,4 @@ def check_architecture(root: Path = Path(".")) -> int:
             errors.append(f"`ast-grep scan` failed:\n{diag}")
 
     if errors:
-        for err in errors:
-            print(f"arch-error: {err}", file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(check_architecture())
+        raise RuntimeError("\n".join(f"arch-error: {err}" for err in errors))

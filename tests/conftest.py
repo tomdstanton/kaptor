@@ -13,6 +13,7 @@ from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.db.compiler import DatabaseCompiler
 from kaptor.db.models import Databases
+from kaptor.pipeline import ReadIngestor
 
 SENSE_CODONS: tuple[bytes, ...] = tuple(
     b"GCT GCC GCA GCG CGT CGC AAT AAC GAT GAC TGT TGC CAA CAG GAA GAG GGT GGC CAT CAC "
@@ -173,11 +174,12 @@ def simulate_paired_reads(
     read_len: int = 150,
     insert_len: int = 320,
     seed: int = 11,
+    sample: bytes | str = b"sample",
 ) -> Reads:
     """Simulate deterministic FR paired-end Illumina `Reads` at target fold-depth via `ReadSimulator`."""
     active = [(seq, float(depth)) for seq, depth in templates if depth > 0.0 and len(seq) >= read_len]
     if not active:
-        return Reads.empty()
+        return ReadIngestor.stamp_sample(Reads.empty(), sample)
     seqs = Seqs.from_parts([f"tpl_{i}".encode() for i in range(len(active))], [s for s, _ in active])
     sim = ReadSimulator(
         error_model=ErrorModel.ILLUMINA,
@@ -187,7 +189,7 @@ def simulate_paired_reads(
         insert_std=16.0,
         seed=seed,
     )
-    return sim(seqs, weights=[d for _, d in active])
+    return ReadIngestor.stamp_sample(sim(seqs, weights=[d for _, d in active]), sample)
 
 
 @pytest.fixture(scope="session")

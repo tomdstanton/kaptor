@@ -1,16 +1,17 @@
-r"""Composable read screening, locus typing, and targeted assembly pipeline ([`StepEvent`][kaptor.events.StepEvent], [`ReadIngestor`][kaptor.pipeline.ReadIngestor], [`KaptorPipeline`][kaptor.pipeline.KaptorPipeline]).
+r"""Composable read screening, locus typing, targeted assembly, and synteny comparison pipeline ([`StepEvent`][kaptor.events.StepEvent], [`ReadIngestor`][kaptor.pipeline.ReadIngestor], [`KaptorPipeline`][kaptor.pipeline.KaptorPipeline]).
 
 Coordinates read loading and filtering across single-end, paired-end (`R1 R2`), interleaved
 [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), [FASTA](https://en.wikipedia.org/wiki/FASTA_format),
 [GFA](https://gfa-spec.github.io/GFA-spec/), standalone or hybrid `--long`, `stdin`, and saved
 `.bacz` result files (`Reads`, [`ScreenHits`][kaptor.screen.ScreenHits],
-[`LocusCalls`][kaptor.typing.LocusCalls], [`LocusAssemblies`][kaptor.assemble.LocusAssemblies]).
+[`LocusCalls`][kaptor.typing.LocusCalls], `Assemblies`, and
+[`LocusComparisons`][kaptor.viz.compare.LocusComparisons]).
 """
 
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from io import BufferedIOBase, RawIOBase
 from pathlib import Path
 from typing import IO, Any, ClassVar, Literal, cast, final
@@ -22,18 +23,20 @@ from baclib.io.bacz import BaczReader
 from baclib.io.base import BioFormat, PeekableReader
 from baclib.io.fastq import FastqReader
 from baclib.pipeline import Pipeline
+from baclib.seq.assembly import Assemblies
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.reads.error import ErrorModel
 from baclib.seq.reads.models import ReadChemistry, ReadInfo, Reads
 from baclib.seq.reads.qc import ReadTrimmer
-from baclib.struct import Batch
+from baclib.struct import Batch, Struct
 
-from kaptor.assemble import LocusAssembler, LocusAssemblies
+from kaptor.assemble import LocusAssembler
 from kaptor.db.models import Databases
 from kaptor.events import StepEvent
 from kaptor.screen import ReadScreener, ScreenHits
 from kaptor.typing import LocusCalls, LocusTyper
+from kaptor.viz.compare import LocusComparator, LocusComparisons
 
 
 @final
@@ -56,8 +59,7 @@ class _TimedStdinReader(BufferedIOBase):
         return self.read(65_536 if size < 0 else size)
 
 
-@dataclass(frozen=True, slots=True)
-class ReadIngestor:
+class ReadIngestor(Struct):
     r"""Read loading, pre-filtering, platform tagging, and short-read quality trimming for one sample.
 
     Handles single-end, auto-detected interleaved paired-end, two-file paired (`R1 R2`), long-read
@@ -242,6 +244,28 @@ class ReadIngestor:
                 stem = stem[: -len(mate_tag)]
                 break
         return (stem or "sample").encode("utf-8")
+
+    @classmethod
+    def stamp_sample(cls, reads: Reads, sample: bytes | str) -> Reads:
+        r"""Tag `reads` with a single canonical `sample` run name so downstream `Tool`s read `Reads.run_names[0]`."""
+        sample_b = sample.encode("utf-8") if isinstance(sample, str) else bytes(sample)
+        run_names = Reads.coerce_run_names(sample_b)
+        if len(reads) == 0:
+            return reads.replace(run_names=run_names)
+        clear_run = np.uint32(~ReadInfo.RUN_ID.mask & 0xFFFFFFFF)
+        infos = (reads.infos & clear_run).astype(np.uint32, copy=False)
+        return reads.replace(infos=infos, run_names=run_names)
+
+    @classmethod
+    def stamp_screen_sample(cls, hits: ScreenHits, sample: bytes | str) -> ScreenHits:
+        r"""Override the recorded sample label on both `hits.samples` and embedded `hits.reads`."""
+        sample_b = sample.encode("utf-8") if isinstance(sample, str) else bytes(sample)
+        stamped_reads = cls.stamp_sample(hits.reads, sample_b)
+        if len(hits) == 0:
+            return hits.replace(reads=stamped_reads)
+        return hits.replace(
+            samples=np.full(len(hits), sample_b, dtype=f"|S{max(len(sample_b), 1)}"), reads=stamped_reads
+        )
 
     @classmethod
     def stamp_long_reads(cls, reads: Reads, *, force: bool = False) -> Reads:
@@ -632,7 +656,7 @@ class ReadIngestor:
 
 
 class KaptorPipeline(Pipeline[Reads, LocusCalls]):
-    r"""Composable read screening, locus typing, and targeted assembly pipeline.
+    r"""Composable read screening, locus typing, targeted assembly, and locus comparison pipeline.
 
     Attributes:
         dbs: Reference [`Databases`][kaptor.db.models.Databases] searched when `dbs` is not passed per call.
@@ -640,9 +664,10 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         screener: [`ReadScreener`][kaptor.screen.ReadScreener] that shortlists candidate loci.
         typer: [`LocusTyper`][kaptor.typing.LocusTyper] that types loci and estimates strain proportions.
         assembler: [`LocusAssembler`][kaptor.assemble.LocusAssembler] that assembles matched locus reads.
+        comparator: [`LocusComparator`][kaptor.viz.compare.LocusComparator] that annotates loci and computes synteny.
 
     Examples:
-        Run typing and targeted locus assembly from paired-end FASTQ files:
+        Compose screening, typing, and targeted locus assembly with `baclib`'s `|` operator:
 
         ```python
         from kaptor.db.manager import DatabaseManager
@@ -663,6 +688,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
     screener: ReadScreener = ReadScreener()
     typer: LocusTyper = LocusTyper()
     assembler: LocusAssembler = field(default_factory=LocusAssembler)
+    comparator: LocusComparator = field(default_factory=LocusComparator)
 
     @classmethod
     def infer_sample_name(cls, source: Any, *, fallback: Any = None) -> bytes:
@@ -692,7 +718,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         }
 
     @staticmethod
-    def _asm_metrics(asm: LocusAssemblies) -> dict[str, int]:
+    def _asm_metrics(asm: Assemblies) -> dict[str, int]:
         return {
             "loci": len(asm),
             "unitigs": asm.total_nodes,
@@ -700,12 +726,17 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             "walks": len(asm.paths),
         }
 
+    def compose(self, dbs: Databases | None = None) -> Pipeline[Any, Assemblies]:
+        r"""Return a `baclib` `Pipeline` composing `screener | typer | assembler` bound to `dbs`."""
+        eff_dbs = self.dbs if dbs is None else dbs
+        return self.screener.bind_targets(eff_dbs) | self.typer.bind_targets(eff_dbs) | self.assembler
+
     def __call__(
         self,
         reads: Reads,
         *,
         dbs: Databases | None = None,
-        sample: bytes | str = b"sample",
+        sample: bytes | str | None = None,
     ) -> LocusCalls:
         r"""Stamp long reads, trim short reads, and type an in-memory `Reads` batch."""
         eff_dbs = self.dbs if dbs is None else dbs
@@ -713,7 +744,9 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             return LocusCalls.empty()
         ing = self._ingestor()
         prepared = ing.trim_reads(ing.stamp_long_reads(reads))
-        return self.typer(prepared, eff_dbs, sample=sample)
+        if sample is not None:
+            prepared = ing.stamp_sample(prepared, sample)
+        return self.typer.bind_targets(eff_dbs)(prepared)
 
     def run_screen(
         self,
@@ -743,14 +776,15 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 ),
             )
             if isinstance(loaded, ScreenHits):
-                StepEvent.emit("screen", t_sieve, {"candidates": len(loaded), "reads": len(loaded.reads)}, wait0=w0)
-                return loaded
+                out_hits = loaded if sample is None else ing.stamp_screen_sample(loaded, sample)
+                StepEvent.emit("screen", t_sieve, {"candidates": len(out_hits), "reads": len(out_hits.reads)}, wait0=w0)
+                return out_hits
             if isinstance(loaded, Reads):
                 if len(eff_dbs.active_loci) == 0:
                     return ScreenHits.empty()
                 t_scr = time.perf_counter()
-                prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
-                hits = self.screener(prepared, eff_dbs, sample=eff_sample)
+                prepared = ing.stamp_sample(ing.trim_reads(ing.stamp_long_reads(loaded)), eff_sample)
+                hits = self.screener.bind_targets(eff_dbs)(prepared)
                 StepEvent.emit("screen", t_scr, {"candidates": len(hits), "reads": len(hits.reads)})
                 return hits
             if loaded is not None:
@@ -758,7 +792,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             assert sieved is not None
             StepEvent.emit("sieve", t_sieve, self._sieve_metrics(sieved), wait0=w0)
             t_scr = time.perf_counter()
-            hits = self.screener(sieved, eff_dbs, sample=eff_sample)
+            hits = self.screener.bind_targets(eff_dbs)(ing.stamp_sample(sieved, eff_sample))
             StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
             return hits
 
@@ -773,7 +807,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         )
         StepEvent.emit("sieve", t_sieve, self._sieve_metrics(sieved), wait0=w0)
         t_scr = time.perf_counter()
-        hits = self.screener(sieved, eff_dbs, sample=eff_sample)
+        hits = self.screener.bind_targets(eff_dbs)(ing.stamp_sample(sieved, eff_sample))
         StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
         return hits
 
@@ -792,6 +826,8 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         eff_dbs = self.dbs if dbs is None else dbs
         ing = self._ingestor(batch_size=batch_size, interleaved=interleaved, bloom_fpr=bloom_fpr)
         items = ing.normalize_inputs(inputs, long_reads=long_reads)
+        bound_scr = self.screener.bind_targets(eff_dbs)
+        bound_ty = self.typer.bind_targets(eff_dbs)
 
         if len(items) == 1 and long_reads is None:
             t0, w0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
@@ -808,17 +844,18 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 return loaded
             if isinstance(loaded, ScreenHits):
                 t_ty = time.perf_counter()
-                calls = self.typer.type_screened(loaded, eff_dbs, sample=sample)
+                eff_hits = loaded if sample is None else ing.stamp_screen_sample(loaded, sample)
+                calls = bound_ty(eff_hits)
                 StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 return calls
             if isinstance(loaded, Reads):
                 eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
                 t_scr = time.perf_counter()
-                prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
-                hits = self.screener(prepared, eff_dbs, sample=eff_sample)
+                prepared = ing.stamp_sample(ing.trim_reads(ing.stamp_long_reads(loaded)), eff_sample)
+                hits = bound_scr(prepared)
                 StepEvent.emit("screen", t_scr, {"candidates": len(hits), "reads": len(hits.reads)})
                 t_ty = time.perf_counter()
-                calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
+                calls = bound_ty(hits)
                 StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 return calls
             if loaded is not None:
@@ -827,10 +864,10 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
             StepEvent.emit("sieve", t0, self._sieve_metrics(sieved), wait0=w0)
             t_scr = time.perf_counter()
-            hits = self.screener(sieved, eff_dbs, sample=eff_sample)
+            hits = bound_scr(ing.stamp_sample(sieved, eff_sample))
             StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
             t_ty = time.perf_counter()
-            calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
+            calls = bound_ty(hits)
             StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
             return calls
 
@@ -844,7 +881,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             bloom_fpr=bloom_fpr,
         )
         t_ty = time.perf_counter()
-        calls = self.typer.type_screened(hits, eff_dbs, sample=sample)
+        calls = bound_ty(hits)
         StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
         return calls
 
@@ -859,7 +896,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         batch_size: int = 65_536,
         interleaved: InterleavedMode = "auto",
         bloom_fpr: float = 0.0001,
-    ) -> LocusAssemblies:
+    ) -> Assemblies:
         r"""Assemble matched locus reads from `LocusCalls` `.bacz`, `ScreenHits` `.bacz`, or raw reads."""
         ing = self._ingestor(batch_size=batch_size, interleaved=interleaved, bloom_fpr=bloom_fpr)
         items = ing.normalize_inputs(inputs, long_reads=long_reads)
@@ -886,7 +923,7 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                     else (None, None)
                 ),
             )
-            if isinstance(loaded, LocusAssemblies):
+            if isinstance(loaded, Assemblies):
                 StepEvent.emit("assemble", t0, self._asm_metrics(loaded), wait0=w0)
                 return loaded
             if isinstance(loaded, LocusCalls):
@@ -896,7 +933,8 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 return asm
             if isinstance(loaded, ScreenHits):
                 t_ty = time.perf_counter()
-                calls = self.typer.type_screened(loaded, _get_dbs(), sample=sample)
+                eff_hits = loaded if sample is None else ing.stamp_screen_sample(loaded, sample)
+                calls = self.typer.bind_targets(_get_dbs())(eff_hits)
                 StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 t_a = time.perf_counter()
                 asm = self.assembler(calls)
@@ -906,11 +944,11 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
                 eff_dbs = _get_dbs()
                 eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
                 t_scr = time.perf_counter()
-                prepared = ing.trim_reads(ing.stamp_long_reads(loaded))
-                hits = self.screener(prepared, eff_dbs, sample=eff_sample)
+                prepared = ing.stamp_sample(ing.trim_reads(ing.stamp_long_reads(loaded)), eff_sample)
+                hits = self.screener.bind_targets(eff_dbs)(prepared)
                 StepEvent.emit("screen", t_scr, {"candidates": len(hits), "reads": len(hits.reads)})
                 t_ty = time.perf_counter()
-                calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
+                calls = self.typer.bind_targets(eff_dbs)(hits)
                 StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
                 t_a = time.perf_counter()
                 asm = self.assembler(calls)
@@ -921,10 +959,10 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
             eff_sample = ing.infer_sample_name(items, fallback=long_reads) if sample is None else sample
             StepEvent.emit("sieve", t0, self._sieve_metrics(sieved), wait0=w0)
             t_scr = time.perf_counter()
-            hits = self.screener(sieved, eff_dbs, sample=eff_sample)
+            hits = self.screener.bind_targets(eff_dbs)(ing.stamp_sample(sieved, eff_sample))
             StepEvent.emit("screen", t_scr, {"candidates": len(hits), "mapped": hits.n_mapped})
             t_ty = time.perf_counter()
-            calls = self.typer.type_screened(hits, eff_dbs, sample=eff_sample)
+            calls = self.typer.bind_targets(eff_dbs)(hits)
             StepEvent.emit("type", t_ty, {"calls": len(calls), "recruited": len(calls.recruited_reads)})
             t_a = time.perf_counter()
             asm = self.assembler(calls)
@@ -944,3 +982,61 @@ class KaptorPipeline(Pipeline[Reads, LocusCalls]):
         asm = self.assembler(calls)
         StepEvent.emit("assemble", t_a, self._asm_metrics(asm))
         return asm
+
+    def run_compare(
+        self,
+        inputs: Any = (),
+        *,
+        dbs: Databases | None = None,
+        db_resolver: Callable[[], Databases] | None = None,
+        refs: Sequence[str] = (),
+        auto_ref: bool | None = None,
+    ) -> LocusComparisons:
+        r"""Annotate assembled loci, calls, or genomes and compute pairwise protein synteny."""
+        t0, w0 = time.perf_counter(), ReadIngestor.stdin_wait_s()
+        if isinstance(inputs, (str, Path, bytes, bytearray, memoryview, Batch)) or not isinstance(inputs, Sequence):
+            raw_items: list[Any] = [inputs]
+        else:
+            raw_items = list(inputs)
+        ReadIngestor.validate_single_stdin(raw_items)
+
+        resolved_sources: list[Any] = []
+        for item in raw_items:
+            if ReadIngestor.is_stdin(item):
+                with ReadIngestor.open_bacz_reader(item) as rdr:
+                    resolved_sources.append(rdr.load())
+            else:
+                resolved_sources.append(item)
+
+        if len(resolved_sources) == 1 and isinstance(resolved_sources[0], LocusComparisons) and not refs:
+            existing = resolved_sources[0]
+            StepEvent.emit(
+                "compare",
+                t0,
+                {"tracks": len(existing), "genes": len(existing.gene_ids), "edges": len(existing.edges)},
+                wait0=w0,
+            )
+            return existing
+
+        eff_dbs = (
+            dbs
+            if dbs is not None
+            else (self.dbs if len(self.dbs) > 0 else (db_resolver() if db_resolver is not None else Databases.empty()))
+        )
+        eff_comp = self.comparator
+        updates: dict[str, Any] = {}
+        if refs:
+            updates["refs"] = tuple(refs)
+        if auto_ref is not None:
+            updates["auto_ref"] = bool(auto_ref)
+        if updates:
+            eff_comp = eff_comp.replace(**updates)
+
+        res = eff_comp.compare_sources(resolved_sources, eff_dbs)
+        StepEvent.emit(
+            "compare",
+            t0,
+            {"tracks": len(res), "genes": len(res.gene_ids), "edges": len(res.edges)},
+            wait0=w0,
+        )
+        return res

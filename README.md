@@ -37,6 +37,8 @@ Install the standalone command-line tool globally with [uv](https://docs.astral.
 
 ```bash
 uv tool install 'kaptor[cli]'
+# Or include optional interactive xy visualization (`kaptor viz`)
+uv tool install 'kaptor[all]'
 ```
 
 Or add kaptor to an existing Python project or virtual environment with uv or [pip](https://pip.pypa.io/):
@@ -44,8 +46,10 @@ Or add kaptor to an existing Python project or virtual environment with uv or [p
 ```bash
 # Command-line tool and Python library
 uv add 'kaptor[cli]'
+# With interactive locus visualization (`kaptor viz`)
+uv add 'kaptor[cli,viz]'
 # OR
-pip install 'kaptor[cli]'
+pip install 'kaptor[all]'
 
 # Python library only
 uv add kaptor
@@ -117,13 +121,30 @@ If you prefer not to save intermediate files, you can also connect commands dire
 kaptor type reads_R1.fastq.gz reads_R2.fastq.gz | kaptor assemble -o assemblies.bacz
 ```
 
+### Compare loci and plot synteny (optional)
+
+Annotate assembled loci (combining matched reference genes with *de novo* ORF discovery) and compute pairwise protein synteny against reference loci with `kaptor compare`, then export or serve interactive [xy](https://github.com/reflex-dev/xy) gene diagrams with `kaptor viz` (requires `kaptor[viz]`):
+
+```bash
+# Compare assembled loci against their matched reference loci (and optional extra refs)
+kaptor compare assemblies.bacz -o comparisons.bacz
+kaptor tsv comparisons.bacz -t genes -o locus_genes.tsv
+
+# Render standalone tabbed HTML or static SVG synteny diagrams
+kaptor viz comparisons.bacz -o synteny.html
+kaptor viz comparisons.bacz -d kpsc_k -o synteny.svg
+
+# Or pipe the full workflow end-to-end
+kaptor type reads_R1.fastq.gz reads_R2.fastq.gz | kaptor assemble | kaptor compare | kaptor viz -o synteny.html
+```
+
 ### Load results and export sequences in Python
 
 You can inspect saved `.bacz` files or run the pipeline directly in Python, and export assembled locus sequences to [FASTA](https://en.wikipedia.org/wiki/FASTA_format) (`.fna`) or assembly graphs to [GFA](https://gfa-spec.github.io/GFA-spec/) (`.gfa`):
 
 ```python
 from baclib.io.auto import BioIO
-from kaptor.assemble import LocusAssemblies
+from baclib.seq.assembly import Assemblies, WalkSpeller
 from kaptor.typing import LocusCalls
 
 # Read saved CLI results
@@ -132,8 +153,8 @@ for call in calls:
     print(call.db_keyword, call.locus, call.type_name, round(call.depth, 1), round(call.scheme_proportion, 3))
 
 # Export assembled locus contigs to FASTA and assembly graphs to GFA
-assemblies = BioIO.read("assemblies.bacz", LocusAssemblies)
-BioIO.write("loci.fna", assemblies.spelled_contigs(), fmt="fasta")
+assemblies = BioIO.read("assemblies.bacz", Assemblies)
+BioIO.write("loci.fna", WalkSpeller()(assemblies), fmt="fasta")
 BioIO.write("loci.gfa", assemblies, fmt="gfa")
 ```
 
@@ -152,23 +173,26 @@ assemblies = pipe.assembler(calls)
 
 - `kaptor db`: download, update, list, inspect, or remove reference databases in `~/.kaptor/databases.bacz`.
 - `kaptor type`: type loci directly from FASTQ reads (short, long, or hybrid) and estimate each locus's depth and proportion in mixed samples.
-- `kaptor assemble`: assemble the reads that matched each called locus into `.bacz` locus assemblies.
-- `kaptor tsv`: export one or more `.bacz` files (`calls`, `screen`, `assemblies`, or `databases`) into a clean TSV table.
+- `kaptor assemble`: assemble the reads that matched each called locus into `.bacz` `Assemblies` graphs.
+- `kaptor compare`: annotate assembled loci, calls, or genomes and compute pairwise protein synteny (`LocusComparisons` `.bacz`).
+- `kaptor viz`: render interactive HTML, static SVG/PNG, or localhost locus gene and synteny diagrams (`kaptor[viz]`).
+- `kaptor tsv`: export one or more `.bacz` files (`calls`, `screen`, `assemblies`, `comparisons`, or `databases`) into a clean TSV table.
 - `kaptor screen`: fast pre-filter to check which reference loci appear in a read set before running full typing.
 - `kaptor info`: show installed kaptor version and package details.
 
 ## Quality-control flags
 
-Each locus call reports a short problem string following Kaptive's symbols:
+Each locus call encodes structural and coding quality checks as `TypingProblem` bitflags (exported as pipe-joined `flags` in `kaptor tsv` and `kaptor type --json`):
 
-| Symbol | Meaning |
-| :---: | :--- |
-| `?` / `?N` | Expected genes were found, but reads do not link every neighbouring gene into one continuous piece (`N` separate pieces). |
-| `-` | One or more expected genes in the locus are missing or poorly covered. |
-| `+` | Reserved flag for extra homologous genes inside the locus. |
-| `*` | An expected gene is intact, but its protein sequence falls below the database identity cutoff (possible novel variant). |
-| `!` | An expected gene is broken by an early stop codon, frameshift, partial deletion, or insertion. |
-| `~` | Reads show a structural break or insertion inside the locus. |
+| Flag | Meaning |
+| :--- | :--- |
+| `NONE` | All expected genes are intact, linked in one piece, and above the protein identity cutoff. |
+| `FRAGMENTED` | Expected genes were detected, but reads do not link every adjacent gene into a single piece (`n_pieces > 1`). |
+| `MISSING_GENES` | One or more expected genes in the reference locus are absent or poorly covered. |
+| `NOVEL_GENES` | An expected gene is intact, but its translated protein falls below the database identity cutoff. |
+| `TRUNCATED_GENES` | An expected gene carries a premature stop codon, frameshift, or internal truncation. |
+| `BREAKPOINTS` | Soft-clipped alignments indicate an internal structural break or insertion (`n_breakpoints > 0`). |
+| `UNEXPECTED_GENES` | Reserved flag for extra homologous genes detected inside the locus. |
 
 ## How kaptor differs from Kaptive
 

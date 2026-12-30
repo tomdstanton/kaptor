@@ -29,6 +29,7 @@ extra_css = [
   "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css",
 ]
 extra_javascript = [
+  "javascripts/xy-mount.js",
   { path = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js", defer = true },
   { path = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js", defer = true },
   { path = "javascripts/katex.js", defer = true },

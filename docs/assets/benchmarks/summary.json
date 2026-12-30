@@ -1,0 +1,33 @@
+{
+  "python_version": "3.14.3",
+  "platform": "Darwin 25.5.0 (arm64)",
+  "n_genomes": 8,
+  "n_databases": 7,
+  "n_reference_loci": 832,
+  "platforms": {
+    "illumina_40x": {
+      "recall": 0.6429,
+      "precision": 0.5625,
+      "exact_genomes": 3,
+      "n_genomes": 8
+    },
+    "ont_30x": {
+      "recall": 0.6429,
+      "precision": 0.6923,
+      "exact_genomes": 4,
+      "n_genomes": 8
+    },
+    "hybrid_20x_15x": {
+      "recall": 0.7143,
+      "precision": 0.625,
+      "exact_genomes": 3,
+      "n_genomes": 8
+    }
+  },
+  "mixture_mae": 0.1783,
+  "showcase": {
+    "tracks": 4,
+    "genes": 90,
+    "edges": 85
+  }
+}

@@ -28,20 +28,21 @@ dependencies = [
 
 [project.optional-dependencies]
 cli = ["pyclio"]
-all = ["kaptor[cli]"]
+viz = ["xy>=0.0.11"]
+all = ["kaptor[cli,viz]"]
 
 [project.scripts]
 kaptor = "kaptor.cli:App.CLI"
 
 [dependency-groups]
 docs = [
-    "kaptor[cli]",
+    "kaptor[cli,viz]",
     "zensical>=0.1.5",
     "mkdocstrings[python]",
     "markdown-exec>=1.14.0",
 ]
 test = [
-    "kaptor[cli]",
+    "kaptor[cli,viz]",
     "pytest>=8.0.0",
     "pytest-benchmark>=5.1.0",
     "pytest-testmon>=2.1.0",
@@ -49,7 +50,7 @@ test = [
     "pytest-cov>=7.1.0",
 ]
 typing = [
-    "kaptor[cli]",
+    "kaptor[cli,viz]",
     "pytest>=8.0.0",
     "pytest-benchmark>=5.1.0",
     "ty",
@@ -59,11 +60,14 @@ lint = [
     "prek",
 ]
 dev = [
-    "kaptor[cli]",
+    "kaptor[cli,viz]",
     { include-group = "docs" },
     { include-group = "test" },
     { include-group = "typing" },
     { include-group = "lint" },
+]
+sim = [
+    "kaptive",
 ]
 
 [project.urls]
@@ -93,6 +97,7 @@ default-groups = ["dev"]
 [tool.uv.sources]
 baclib = { git = "https://github.com/tomdstanton/baclib.git", branch = "main" }
 pyclio = { git = "https://github.com/tomdstanton/clio.git", branch = "main" }
+kaptive = { git = "https://github.com/tomdstanton/Kaptive.git", branch = "develop" }
 
 [tool.ruff]
 line-length = 120
@@ -144,6 +149,12 @@ python-version = "3.14"
 [tool.ty.rules]
 missing-type-argument = "error"
 possibly-unresolved-reference = "warn"
+
+[[tool.ty.overrides]]
+include = ["benchmarks/truth.py"]
+
+[tool.ty.overrides.rules]
+import-not-found = "ignore"
 
 [tool.pytest.ini_options]
 minversion = "8.0"

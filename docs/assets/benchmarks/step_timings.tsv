@@ -1,0 +1,5 @@
+benchmark	median_ms	iqr_ms	mean_ms	ops_per_s
+test_benchmark_screen	2.16	0.24	2.29	435.8
+test_benchmark_type_mixture	17.18	1.21	17.51	57.1
+test_benchmark_assemble	1.69	0.11	1.76	569.8
+test_benchmark_compare	3.91	0.19	3.95	253.3

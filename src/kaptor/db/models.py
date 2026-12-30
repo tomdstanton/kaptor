@@ -61,7 +61,7 @@ class Locus(View["Loci"]):
         self._bind_batch(
             Loci(
                 seqs=seq.to_batch(),
-                serotypes=Databases._scalar_bytes(serotype),
+                serotypes=np.array([bytes(serotype)], dtype="S"),
                 seeds=sd_batch,
                 gene_intervals=g_ivs,
                 genes=Seqs.empty() if genes is None else genes,
@@ -246,23 +246,22 @@ class Database(View["Databases"]):
         contact: bytes = b"{}",
     ) -> None:
         loc = Loci.empty() if loci is None else loci
-        s1 = Databases._scalar_bytes
         self._bind_batch(
             Databases(
-                keywords=s1(keyword),
-                names=s1(name),
-                genbanks=s1(genbank),
-                organisms=s1(organism),
+                keywords=np.array([bytes(keyword)], dtype="S"),
+                names=np.array([bytes(name)], dtype="S"),
+                genbanks=np.array([bytes(genbank)], dtype="S"),
+                organisms=np.array([bytes(organism)], dtype="S"),
                 taxa=np.array([int(taxon)], dtype=np.uint32),
-                antigens=s1(antigen),
-                pathways=s1(pathway),
-                versions=s1(version),
+                antigens=np.array([bytes(antigen)], dtype="S"),
+                pathways=np.array([bytes(pathway)], dtype="S"),
+                versions=np.array([bytes(version)], dtype="S"),
                 id_thresholds=np.array([float(id_threshold)], dtype=np.float32),
-                owners=s1(owner),
-                repos=s1(repo),
-                branches=s1(branch),
-                dois=s1(doi),
-                contacts=s1(contact),
+                owners=np.array([bytes(owner)], dtype="S"),
+                repos=np.array([bytes(repo)], dtype="S"),
+                branches=np.array([bytes(branch)], dtype="S"),
+                dois=np.array([bytes(doi)], dtype="S"),
+                contacts=np.array([bytes(contact)], dtype="S"),
                 loci=loc,
                 offsets=np.zeros(1, dtype=np.int32),
                 lengths=np.array([len(loc)], dtype=np.int32),
@@ -337,11 +336,6 @@ class Databases(RaggedBatch[Database], KeyedBase):
     )
     _bloom_cache: BloomFilter | None = field(default=None, init=False, repr=False, compare=False, hash=False)
     _colored_seeds_cache: ColoredSeeds | None = field(default=None, init=False, repr=False, compare=False, hash=False)
-
-    @staticmethod
-    def _scalar_bytes(val: bytes | str) -> Types.BytesArray:
-        raw = val.encode("utf-8") if isinstance(val, str) else bytes(val)
-        return np.array([raw], dtype=f"|S{max(len(raw), 1)}")
 
     @property
     def schema_version(self) -> int:

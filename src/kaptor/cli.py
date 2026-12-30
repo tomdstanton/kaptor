@@ -6,10 +6,13 @@ Provides composable commands registered on [`App.CLI`][kaptor.cli.App]:
 - [`Screen`][kaptor.cli.Screen] (`kaptor screen`): quickly check reads for candidate loci.
 - [`Type`][kaptor.cli.Type] (`kaptor type`): identify K and O antigen loci and strain proportions.
 - [`Assemble`][kaptor.cli.Assemble] (`kaptor assemble`): assemble the reads matching each detected locus.
+- [`Compare`][kaptor.cli.Compare] (`kaptor compare`): annotate loci and compute pairwise protein synteny.
+- [`Viz`][kaptor.cli.Viz] (`kaptor viz`): render interactive locus gene diagrams and synteny plots (`kaptor[viz]`).
 - [`Tsv`][kaptor.cli.Tsv] (`kaptor tsv`): convert `.bacz` result files into TSV tables.
 - [`Info`][kaptor.cli.Info] (`kaptor info`): display installed version and package details.
 """
 
+import importlib
 import numbers
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -34,8 +37,9 @@ from kaptor.db.models import Databases
 from kaptor.events import StepEvent
 from kaptor.pipeline import KaptorPipeline, ReadIngestor
 from kaptor.screen import ReadScreener
-from kaptor.tsv import KaptorTsv
-from kaptor.typing import LocusTyper
+from kaptor.tsv import KaptorTsv, LocusCallsTsvWriter
+from kaptor.typing import LocusTyper, TypingProblem
+from kaptor.viz.compare import LocusComparator
 
 
 @final
@@ -45,7 +49,7 @@ class _CliShared:
     DEFAULT_SCREEN_DECONVOLVER: ClassVar[Deconvolver] = Deconvolver(solver="em", bic_prune=False)
     DEFAULT_TYPE_DECONVOLVER: ClassVar[Deconvolver] = Deconvolver(solver="em", min_weight=0.01, bic_prune=True)
     DEFAULT_ASSEMBLER: ClassVar[Assembler] = Assembler(
-        k=31, min_count=2, min_base_qual=10, max_tip_len=62, max_bubble_len=124
+        k=31, min_count=2, min_base_qual=10, max_tip_len=1000, max_bubble_len=1500, max_bubble_depth_ratio=1.0
     )
     DEFAULT_MDBG: ClassVar[SeederAssembler] = SeederAssembler(
         k=5,
@@ -54,6 +58,7 @@ class _CliShared:
         min_depth=2.0,
         max_tip_len=1500,
         max_bubble_len=1500,
+        max_bubble_depth_ratio=1.0,
     )
     INTERLEAVED_MAP: ClassVar[dict[str, bool | Literal["auto"]]] = {
         "auto": "auto",
@@ -578,6 +583,7 @@ class Type(Command):
                 on_prog,
                 f"Typed {len(calls):,} call(s) ({len(calls.recruited_reads):,} reads) -> {output}",
             )
+        flags_arr = LocusCallsTsvWriter.format_flags(calls.problems, TypingProblem)
         summary = {
             "sample": bytes(calls.samples[0]).decode("utf-8")
             if len(calls) > 0
@@ -590,7 +596,7 @@ class Type(Command):
                     "locus": bytes(calls.loci[i]).decode("utf-8"),
                     "type": bytes(calls.types[i]).decode("utf-8"),
                     "typeable": bool(calls.typeable[i]),
-                    "problems": bytes(calls.problem_symbols[i]).decode("utf-8"),
+                    "flags": bytes(flags_arr[i]).decode("utf-8"),
                     "depth": round(float(calls.depths[i]), 2),
                     "scheme_proportion": round(float(calls.scheme_proportions[i]), 4),
                     "sample_proportion": round(float(calls.sample_proportions[i]), 4),
@@ -644,6 +650,12 @@ class Assemble(Command):
             Literal["auto", "short", "long"],
             Arg(group="Assembly", help="Choose short-read or long-read assembly (`auto`, `short`, `long`)."),
         ] = "auto",
+        polisher_rounds: Annotated[
+            int, Arg(group="Assembly", help="Polishing rounds on hybrid/long unitigs (0 disables).")
+        ] = 2,
+        no_collapse_bubbles: Annotated[
+            bool, Arg(group="Assembly", help="Keep uncollapsed multi-allele bubbles in locus graphs.")
+        ] = False,
         assembler: Annotated[Assembler, Arg(group="Short-Read Assembly")] = _CliShared.DEFAULT_ASSEMBLER,
         mdbg: Annotated[SeederAssembler, Arg(prefix="mdbg", group="Long-Read Assembly")] = _CliShared.DEFAULT_MDBG,
         long: Annotated[
@@ -670,7 +682,15 @@ class Assemble(Command):
         r"""Assemble matched locus reads and save locus assembly graphs to `output`."""
         t0 = time.perf_counter()
         eff_inputs = _CliShared.resolve_inputs(self, inputs, long)
-        pipe = KaptorPipeline(assembler=LocusAssembler(assembler=assembler, mdbg=mdbg, mode=mode))
+        pipe = KaptorPipeline(
+            assembler=LocusAssembler(
+                assembler=assembler,
+                mdbg=mdbg,
+                mode=mode,
+                polisher_rounds=polisher_rounds,
+                collapse_bubbles=not no_collapse_bubbles,
+            )
+        )
         with _CliShared.live_status(
             self.cli,
             "assemble · building locus assemblies...",
@@ -711,6 +731,193 @@ class Assemble(Command):
 
 
 @final
+class Compare(Command):
+    r"""Annotate assembled loci, calls, or genomes and compute pairwise protein synteny."""
+
+    name = "compare"
+
+    def __call__(
+        self,
+        inputs: Annotated[
+            tuple[Path, ...] | list[Path],
+            Arg(
+                positional=True,
+                block_tty="stdin",
+                help="Assemblies/calls/genomes `.bacz`, `.gfa`, `.gbk` file(s), or `-` from stdin.",
+            ),
+        ] = (),
+        *,
+        output: Annotated[
+            Path,
+            Arg(
+                short="-o",
+                group="Outputs",
+                block_tty="stdout",
+                help="Output `.bacz` file for `LocusComparisons`, or `-` to write to a pipe.",
+            ),
+        ] = Path("-"),
+        ref: Annotated[
+            tuple[str, ...] | list[str],
+            Arg(short="-r", group="References", help="Additional reference locus `<db>:<locus>` (repeatable)."),
+        ] = (),
+        no_auto_ref: Annotated[
+            bool,
+            Arg(group="References", help="Disable automatic inclusion of matched reference loci from `dbs`."),
+        ] = False,
+        db: Annotated[
+            tuple[str, ...] | list[str],
+            Arg(short="-d", group="Databases", help="Database name(s) or `.gbk`/`.bacz` file(s) to search."),
+        ] = (),
+        store: Annotated[Path | None, Arg(group="Databases", help="Path to a custom `databases.bacz` file.")] = None,
+        min_identity: Annotated[
+            float, Arg(group="Synteny", help="Minimum `% AA identity` for pairwise synteny edges.")
+        ] = 40.0,
+        min_coverage: Annotated[
+            float, Arg(group="Synteny", help="Minimum `% AA alignment coverage` for pairwise synteny edges.")
+        ] = 50.0,
+        piece_gap: Annotated[
+            int, Arg(group="Layout", help="Base-pair visual gap inserted between assembled contig pieces.")
+        ] = 500,
+    ) -> dict[str, Any]:
+        r"""Compare locus tracks against matched/explicit reference loci and write `LocusComparisons` `.bacz`."""
+        t0 = time.perf_counter()
+        eff_inputs: tuple[Path, ...] = tuple(inputs)
+        if not eff_inputs and not ref:
+            self.guard_tty("stdin", "-", label="inputs")
+            eff_inputs = (Path("-"),)
+        ReadIngestor.validate_single_stdin(eff_inputs)
+        comp = LocusComparator(
+            min_identity=min_identity,
+            min_coverage=min_coverage,
+            piece_gap_bp=piece_gap,
+            auto_ref=not no_auto_ref,
+            refs=tuple(ref),
+        )
+        pipe = KaptorPipeline(comparator=comp)
+        with _CliShared.live_status(
+            self.cli,
+            "compare · annotating loci and computing synteny...",
+            output=output,
+            inputs=eff_inputs,
+        ) as on_prog:
+            res = pipe.run_compare(
+                eff_inputs,
+                db_resolver=lambda: _CliShared.resolve_dbs(db, store),
+            )
+            size_bytes = _CliShared.save_archive(
+                res,
+                output,
+                on_prog,
+                f"Compared {len(res):,} tracks ({len(res.edges):,} synteny edges) -> {output}",
+            )
+        summary = {
+            "n_tracks": len(res),
+            "n_genes": len(res.gene_ids),
+            "n_edges": len(res.edges),
+            "output": str(output),
+            "size_bytes": size_bytes,
+        }
+        return _CliShared.finish_archive(
+            self.cli,
+            "kaptor compare",
+            t0,
+            summary,
+            [
+                ("Tracks", f"{summary['n_tracks']:,} ({summary['n_genes']:,} genes)"),
+                ("Synteny", f"{summary['n_edges']:,} pairwise edges"),
+            ],
+        )
+
+
+@final
+class Viz(Command):
+    r"""Render interactive locus gene diagrams and synteny plots using `xy` (`kaptor[viz]`)."""
+
+    name = "viz"
+
+    def __call__(
+        self,
+        input_path: Annotated[
+            Path,
+            Arg(
+                positional=True,
+                block_tty="stdin",
+                help="Input `.bacz` (`comparisons`, `assemblies`, `calls`, `genomes`), `.gfa`, `.gbk`, or `-`.",
+            ),
+        ] = Path("-"),
+        *,
+        output: Annotated[
+            Path | None,
+            Arg(
+                short="-o",
+                group="Outputs",
+                help="Write static/standalone `.html`, `.svg`, or `.png` instead of serving.",
+            ),
+        ] = None,
+        db: Annotated[
+            str | None,
+            Arg(short="-d", group="Display", help="Scheme keyword to render when exporting a single `.svg`/`.png`."),
+        ] = None,
+        title: Annotated[str, Arg(group="Display", help="Optional title override for the rendered plot.")] = "",
+        no_labels: Annotated[bool, Arg(group="Display", help="Hide gene symbol labels above arrows.")] = False,
+        no_ribbons: Annotated[bool, Arg(group="Display", help="Hide pairwise synteny ribbons.")] = False,
+        min_identity: Annotated[
+            float, Arg(group="Display", help="Minimum `% AA identity` cutoff for displayed synteny ribbons.")
+        ] = 40.0,
+        theme: Annotated[
+            Literal["auto", "light", "dark"],
+            Arg(group="Display", help="Color theme (`auto`, `light`, or `dark`)."),
+        ] = "auto",
+        host: Annotated[str, Arg(group="Server", help="Bind address when serving interactively.")] = "127.0.0.1",
+        port: Annotated[int, Arg(group="Server", help="Port for local viewer server (`0` picks a free port).")] = 0,
+        no_open: Annotated[bool, Arg(group="Server", help="Do not launch the system web browser.")] = False,
+    ) -> dict[str, Any]:
+        r"""Render or serve interactive locus diagrams from `input_path`."""
+        t0 = time.perf_counter()
+        if ReadIngestor.is_stdin(input_path):
+            self.guard_tty("stdin", "-", label="input_path")
+        try:
+            plot_mod = importlib.import_module("kaptor.viz.plot")
+        except ImportError as exc:
+            raise ImportError(
+                "Visualization requires optional `xy` support. Install with: uv add 'kaptor[viz]' (or pip install 'kaptor[viz]')."
+            ) from exc
+        viz = plot_mod.Visualizer(
+            title=title,
+            show_labels=not no_labels,
+            show_ribbons=not no_ribbons,
+            min_identity=min_identity,
+            theme=theme,
+        )
+        target = viz.load_target(input_path)
+        if output is not None:
+            summary = viz.export(target, output, db=db)
+            summary["elapsed_s"] = ReadIngestor.active_elapsed_s(t0)
+            _CliShared.emit_box(
+                self.cli,
+                "kaptor viz",
+                [
+                    ("Schemes", ", ".join(summary["schemes"])),
+                    ("Output", f"{summary['output']} ({summary['size_bytes']:,} bytes)"),
+                    ("Elapsed", f"{summary['elapsed_s']:.3f} s"),
+                ],
+            )
+            return summary
+        url, server = viz.serve(target, host=host, port=port, open_browser=not no_open)
+        try:
+            if self.cli is not None:
+                self.cli.msg(f"Serving kaptor viz at {url} (press Ctrl+C to stop)")
+            while True:
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
+        return {"url": url, "elapsed_s": ReadIngestor.active_elapsed_s(t0)}
+
+
+@final
 class Tsv(Command):
     r"""Convert one or more `.bacz` result files into a TSV table."""
 
@@ -723,7 +930,7 @@ class Tsv(Command):
             Arg(
                 positional=True,
                 block_tty="stdin",
-                help="One or more `.bacz` files (`calls`, `screen`, `assemblies`, `databases`), or `-` to read from a pipe.",
+                help="One or more `.bacz` files (`calls`, `screen`, `assemblies`, `comparisons`, `databases`), or `-`.",
             ),
         ] = (),
         *,
@@ -740,7 +947,7 @@ class Tsv(Command):
             Arg(
                 short="-t",
                 group="Table Selection",
-                help="Table to export (`calls`, `hits`, `loci`, `unitigs`, `links`, `databases`).",
+                help="Table to export (`calls`, `hits`, `loci`, `unitigs`, `links`, `tracks`, `genes`, `edges`, `databases`).",
             ),
         ] = None,
         columns: Annotated[
@@ -819,7 +1026,7 @@ class App:
     CLI: ClassVar[Cli] = Cli(
         prog="kaptor",
         description="Type bacterial K and O antigen loci directly from sequencing reads.",
-        commands=[Db, Screen, Type, Assemble, Tsv, Info],
+        commands=[Db, Screen, Type, Assemble, Compare, Viz, Tsv, Info],
         enable_agent_flags=True,
         examples=(
             "```bash\n"
@@ -831,8 +1038,10 @@ class App:
             "# Combine many sample .bacz files into one cohort table, or pipe directly\n"
             "kaptor tsv runs/*.bacz -o cohort.tsv.zst\n"
             "kaptor type reads_R1.fastq.gz reads_R2.fastq.gz | kaptor tsv > calls.tsv\n\n"
-            "# Assemble the reads matching each detected locus\n"
+            "# Assemble the reads matching each detected locus, compare against references, and plot synteny\n"
             "kaptor assemble calls.bacz -o assemblies.bacz\n"
+            "kaptor compare assemblies.bacz -o comparisons.bacz\n"
+            "kaptor viz comparisons.bacz -o synteny.html\n"
             "```"
         ),
         sections={

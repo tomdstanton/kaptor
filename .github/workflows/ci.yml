@@ -56,7 +56,7 @@ jobs:
           tool: ast-grep
 
       - name: Enforce architecture & LOC budgets
-        run: uv run --no-sync python scripts/check_architecture.py
+        run: uv run --no-sync clio scripts/check_architecture.py:check_architecture
 
       - name: Verify strict documentation build
         run: uv run --no-sync zensical build --clean --strict
@@ -87,6 +87,18 @@ jobs:
 
       - name: Install Python ${{ matrix.python-version }} & test dependencies
         run: uv sync --frozen --python ${{ matrix.python-version }} --group test
+
+      - name: Cache official reference databases
+        uses: actions/cache@v4
+        with:
+          path: ~/.kaptor
+          key: kaptor-dbs-v1-${{ runner.os }}
+
+      - name: Ensure reference databases installed
+        run: |
+          if [ ! -f ~/.kaptor/databases.bacz ]; then
+            uv run --no-sync kaptor db add
+          fi
 
       - name: Run pytest suite with coverage
         run: |

@@ -61,3 +61,5 @@ tests/data/*.fna
 tests/data/*.gz
 tests/data/*.zst
 tests/data/*.bacz
+!tests/data/sim/
+!tests/data/sim/*.bacz

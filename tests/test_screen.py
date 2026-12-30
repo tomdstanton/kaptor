@@ -12,7 +12,7 @@ from baclib.seq.reads.models import Reads
 from baclib.seq.reads.simulate import ReadSimulator
 
 from kaptor.db.models import Databases
-from kaptor.pipeline import KaptorPipeline
+from kaptor.pipeline import KaptorPipeline, ReadIngestor
 from kaptor.screen import ReadScreener, ScreenHits
 from tests.conftest import make_dna, simulate_paired_reads
 
@@ -28,9 +28,11 @@ def test_screener_in_memory_and_bacz_roundtrip(sim_panel: dict[str, Any], tmp_pa
             (make_dna(12_000, seed=505), 10.0),
         ],
         seed=101,
+        sample="iso_scr",
     )
-    hits = ReadScreener()(reads, dbs, sample="iso_scr")
+    hits = ReadScreener()(reads, dbs)
     assert hits.n_mapped > 0
+    assert hits.samples[0] == b"iso_scr"
     assert len(hits.reads) == len(reads)
     qnames = [bytes(hits.db_keywords[i]) + b":" + bytes(hits.loci[i]) for i in range(len(hits))]
     assert b"sim_a_k:KL1" in qnames and b"sim_a_o:OL101" in qnames
@@ -89,8 +91,9 @@ def test_screener_prunes_offtarget_long_reads(sim_panel: dict[str, Any]) -> None
     noise_reads = ReadSimulator(
         error_model=ErrorModel.ONT, n_fragments=12, read_length=2400, length_std=100.0, seed=911
     )(Seqs.from_parts([b"noise"], [make_dna(6_000, seed=912)]))
-    long_reads = Reads.concat([target_reads, noise_reads])
-    hits = ReadScreener()(long_reads, dbs, sample="ont_prune")
+    long_reads = ReadIngestor.stamp_sample(Reads.concat([target_reads, noise_reads]), "ont_prune")
+    hits = ReadScreener().bind_targets(dbs)(long_reads)
+    assert hits.samples[0] == b"ont_prune"
     qnames = dbs.qualified_locus_names[hits.candidate_indices].tolist()
     assert b"sim_a_k:KL1" in qnames
     assert len(hits.reads) == len(target_reads)
